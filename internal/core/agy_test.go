@@ -264,3 +264,105 @@ func TestSetupAgyStatusLine(t *testing.T) {
 		t.Fatalf("wrapped custom statusLine was modified:\n%s", string(afterWrapped))
 	}
 }
+
+func holdTestLock(t *testing.T, path string) func() {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tryPlatformLock(f); err != nil {
+		f.Close()
+		t.Fatalf("acquire test lock %s: %v", path, err)
+	}
+	return func() {
+		unlockPlatformLock(f)
+		f.Close()
+	}
+}
+
+func TestIngestAgyStatusLineDebounceAndLockContention(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	c := newAgyTestConfig(t, now)
+
+	payload := func(frac float64, resetIn int) []byte {
+		return []byte(`{
+			"product": "antigravity",
+			"email": "dev@example.com",
+			"plan_tier": "Pro",
+			"quota": {
+				"gemini-5h": {
+					"remaining_fraction": ` + jsonNumber(frac) + `,
+					"reset_time": "2026-11-22T18:00:00Z",
+					"reset_in_seconds": ` + jsonNumber(float64(resetIn)) + `
+				}
+			}
+		}`)
+	}
+
+	if _, err := c.IngestAgyStatusLine(payload(0.65, 14400), ""); err != nil {
+		t.Fatalf("initial ingest failed: %v", err)
+	}
+	key := storeKey(Antigravity, "dev@example.com", "")
+	firstFetchedAt := c.readCache()[key].FetchedAt
+
+	// 2s later with the same quota (only fetched_at and reset_in_seconds ticking):
+	// fast path skips cache.lock and avoids rewriting cache.json.
+	c.Now = func() time.Time { return now.Add(2 * time.Second) }
+	releaseCache := holdTestLock(t, c.lockFile())
+	start := time.Now()
+	if _, err := c.IngestAgyStatusLine(payload(0.65, 14398), ""); err != nil {
+		releaseCache()
+		t.Fatalf("debounced ingest failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= agyHookLockWait {
+		releaseCache()
+		t.Fatalf("debounced ingest waited on cache lock (%v)", elapsed)
+	}
+	if got := c.readCache()[key].FetchedAt; got != firstFetchedAt {
+		releaseCache()
+		t.Fatalf("debounced ingest rewrote cache: fetchedAt %d != %d", got, firstFetchedAt)
+	}
+
+	// When quota actually changes while cache.lock is held, fail fast within agyHookLockWait
+	// instead of blocking for the 15s lockWait and getting SIGKILLed by agy.
+	start = time.Now()
+	if _, err := c.IngestAgyStatusLine(payload(0.50, 14397), ""); err != nil {
+		releaseCache()
+		t.Fatalf("contended cache ingest returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		releaseCache()
+		t.Fatalf("contended cache ingest blocked too long: %v", elapsed)
+	}
+	releaseCache()
+
+	// Once unlocked, the changed quota writes immediately even within the 15s window.
+	if _, err := c.IngestAgyStatusLine(payload(0.50, 14396), ""); err != nil {
+		t.Fatalf("changed quota ingest failed: %v", err)
+	}
+	if got := c.readCache()[key].FetchedAt; got != now.Add(2*time.Second).UnixMilli() {
+		t.Fatalf("changed quota did not update cache: fetchedAt=%d", got)
+	}
+
+	// Contended accounts.lock on a new account also fails fast without error.
+	releaseIdx := holdTestLock(t, c.indexLockFile())
+	start = time.Now()
+	if _, err := c.IngestAgyStatusLine([]byte(`{"email":"other@example.com","plan_tier":"Pro"}`), ""); err != nil {
+		releaseIdx()
+		t.Fatalf("contended index ingest returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		releaseIdx()
+		t.Fatalf("contended index ingest blocked too long: %v", elapsed)
+	}
+	releaseIdx()
+}
+
+func jsonNumber(v float64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

@@ -14,7 +14,7 @@ import (
 )
 
 func TestAgyCLIHookAndStatus(t *testing.T) {
-	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	dir := t.TempDir()
 	cfg := &core.Config{
 		Dir:             filepath.Join(dir, "aiu"),
@@ -45,7 +45,8 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse hook agy: %v", err)
 	}
-	stdinJSON := `{"product":"antigravity","email":"user@gmail.com","plan_tier":"Pro","quota":{"gemini-weekly":{"remaining_fraction":0.8,"reset_time":"2026-11-29T00:00:00Z"}}}`
+	resetAt := now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	stdinJSON := `{"product":"antigravity","email":"user@gmail.com","plan_tier":"Pro","quota":{"gemini-weekly":{"remaining_fraction":0.8,"reset_time":"` + resetAt + `"}}}`
 	a = &app{cfg: cfg, opts: opts, stdin: strings.NewReader(stdinJSON), stdout: &stdout, stderr: &stderr}
 	if err := a.hook(context.Background()); err != nil {
 		t.Fatalf("hook agy failed: %v", err)
