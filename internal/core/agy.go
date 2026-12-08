@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	agyUsageSource  = "antigravity-statusline"
-	agyStaleAfter   = 12 * time.Hour
-	agyHookSubcmd   = "hook agy"
+	agyUsageSource   = "antigravity-statusline"
+	agyStaleAfter    = 12 * time.Hour
+	agyHookSubcmd    = "hook agy"
+	agyHookLockWait  = 100 * time.Millisecond
+	agyWriteInterval = 15 * time.Second
 )
 
 // AgyStatusLinePayload is the documented JSON payload Antigravity CLI pipes to a
@@ -91,6 +93,10 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 	}
 
 	key := storeKey(Antigravity, email, "")
+	if !agyCacheNeedsWrite(c.readCache(), key, email, planTier, payload.Quota, nowMs) {
+		return saved, nil
+	}
+
 	var usageRaw json.RawMessage
 	if len(payload.Quota) > 0 {
 		env := agyUsageEnvelope{
@@ -106,10 +112,13 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 		usageRaw = raw
 	}
 
-	if err := c.withCacheLock(func(data cache) bool {
+	if err := c.withCacheLockTimeout(agyHookLockWait, func(data cache) bool {
+		if !agyCacheNeedsWrite(data, key, email, planTier, payload.Quota, nowMs) {
+			return false
+		}
 		changed := false
 		act := data[agyActiveKey]
-		if act == nil || act.Email != email || nowMs-act.VerifiedAt >= 15*1000 {
+		if act == nil || act.Email != email || nowMs-act.VerifiedAt >= agyWriteInterval.Milliseconds() {
 			data[agyActiveKey] = &cacheEntry{Email: email, VerifiedAt: nowMs}
 			changed = true
 		}
@@ -118,8 +127,7 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 			if e == nil {
 				e = &cacheEntry{}
 			}
-			// Always update when quota data changed or >15s passed since last write.
-			if !bytes.Equal(e.Usage, usageRaw) || nowMs-e.FetchedAt >= 15*1000 || e.LastError != "" {
+			if !agyUsageEquivalent(e.Usage, planTier, payload.Quota) || nowMs-e.FetchedAt >= agyWriteInterval.Milliseconds() || e.LastError != "" {
 				e.Usage = usageRaw
 				e.FetchedAt = nowMs
 				e.AttemptedAt = nowMs
@@ -136,6 +144,56 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 		}
 	}
 	return saved, nil
+}
+
+func agyCacheNeedsWrite(data cache, key, email, planTier string, quota map[string]AgyQuotaBucket, nowMs int64) bool {
+	act := data[agyActiveKey]
+	if act == nil || act.Email != email || nowMs-act.VerifiedAt >= agyWriteInterval.Milliseconds() {
+		return true
+	}
+	if len(quota) > 0 {
+		e := data[key]
+		if e == nil || e.LastError != "" || nowMs-e.FetchedAt >= agyWriteInterval.Milliseconds() {
+			return true
+		}
+		if !agyUsageEquivalent(e.Usage, planTier, quota) {
+			return true
+		}
+	}
+	return false
+}
+
+func agyUsageEquivalent(existingRaw json.RawMessage, planTier string, quota map[string]AgyQuotaBucket) bool {
+	if len(existingRaw) == 0 {
+		return false
+	}
+	var prev agyUsageEnvelope
+	if err := json.Unmarshal(existingRaw, &prev); err != nil {
+		return false
+	}
+	if prev.Source != agyUsageSource || prev.PlanTier != planTier || len(prev.Quota) != len(quota) {
+		return false
+	}
+	for k, cur := range quota {
+		prevB, ok := prev.Quota[k]
+		if !ok {
+			return false
+		}
+		if !floatPtrEqual(prevB.RemainingFraction, cur.RemainingFraction) ||
+			!floatPtrEqual(prevB.RemainingAmount, cur.RemainingAmount) ||
+			prevB.ResetTime != cur.ResetTime ||
+			prevB.Disabled != cur.Disabled {
+			return false
+		}
+	}
+	return true
+}
+
+func floatPtrEqual(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func addIgnoredAgy(idx *Index, email string) {
@@ -205,7 +263,7 @@ func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier 
 
 	var saved *SavedAccount
 	var ignored bool
-	err := withFileLock(c.indexLockFile(), func() error {
+	err := withFileLockTimeout(c.indexLockFile(), agyHookLockWait, func() error {
 		idx, err := c.LoadIndex()
 		if err != nil {
 			return err
@@ -259,6 +317,9 @@ func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier 
 		}
 		return nil
 	})
+	if errors.Is(err, errLockTimeout) {
+		return nil, false, nil
+	}
 	return saved, ignored, err
 }
 
