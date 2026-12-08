@@ -1,4 +1,4 @@
-VERSION   ?= 0.4.0
+VERSION   ?= 0.4.1
 BUILD     ?= $(shell git rev-list --count HEAD 2>/dev/null || echo 1)
 BUNDLE_ID ?= dev.aiu.menubar
 CLI_ID    ?= io.getparable.aiu.cli
