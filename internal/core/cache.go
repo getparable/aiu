@@ -27,8 +27,9 @@ type cacheEntry struct {
 }
 
 const (
-	machineKey = "$machine"
-	profileKey = "$profile"
+	machineKey   = "$machine"
+	profileKey   = "$profile"
+	agyActiveKey = "$agy_active"
 )
 
 var errLocked = errors.New("the usage cache is locked by another process")
@@ -51,7 +52,11 @@ func (c *Config) writeCache(data cache) {
 // on the machine shares the cache, and an unlocked read-modify-write from two
 // processes loses whichever update landed first — including a 429 cooldown.
 func (c *Config) withCacheLock(fn func(cache) bool) error {
-	err := withFileLock(c.lockFile(), func() error {
+	return c.withCacheLockTimeout(lockWait, fn)
+}
+
+func (c *Config) withCacheLockTimeout(wait time.Duration, fn func(cache) bool) error {
+	err := withFileLockTimeout(c.lockFile(), wait, func() error {
 		data := c.readCache()
 		if fn(data) {
 			c.writeCache(data)
