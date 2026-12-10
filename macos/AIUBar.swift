@@ -1426,6 +1426,7 @@ struct Panel: View {
     @State private var pane: Pane = .usage
     @State private var listHeight: CGFloat = 0
     @State private var listPosition = ScrollPosition(edge: .top)
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1469,6 +1470,10 @@ struct Panel: View {
             if pane == .usage {
                 iconButton("arrow.clockwise", help: "Refresh") { Task { await store.refresh() } }
                     .disabled(store.loading)
+                iconButton("macwindow", help: "Open dashboard") {
+                    openWindow(id: DashboardView.windowID)
+                    NSApp.activate()
+                }
                 iconButton("plus", help: "Add account") { pane = .add }
                 iconButton("gearshape", help: "Settings") { pane = .settings }
             } else {
@@ -1633,13 +1638,12 @@ struct AIUBarApp: App {
     @State private var store = Store()
 
     var body: some Scene {
-        WindowGroup("AIU Settings", id: "settings") {
-            SettingsView()
+        Window("AIU", id: DashboardView.windowID) {
+            DashboardView()
                 .environment(store)
-                .frame(width: 360)
-                .padding(16)
+                .frame(minWidth: 900, minHeight: 460)
         }
-        .defaultSize(width: 392, height: 480)
+        .defaultSize(width: 1000, height: 720)
 
         MenuBarExtra {
             Panel().environment(store)

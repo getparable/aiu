@@ -33,11 +33,19 @@ struct UsageWindow: Decodable, Hashable {
     let percent: Double
     let resetsAt: Date?
     let severity: String?
+    let known: Bool?
+    let openedAt: Date?
+    let history: [HistoryPoint]?
 
     /// "5h session" → "5h", "7d all" → "7d", "7d Fable" stays.
     var shortLabel: String {
         label.replacingOccurrences(of: " session", with: "").replacingOccurrences(of: " all", with: "")
     }
+}
+
+struct HistoryPoint: Decodable, Hashable {
+    let at: Date
+    let percent: Double
 }
 
 struct LoginHealth: Decodable, Hashable {
