@@ -133,6 +133,9 @@ final class Store {
     /// While the onboarding window is up, nothing else reads the Keychain, so the
     /// first prompt the user sees is the one the window has just explained.
     var onboardingOpen = false
+    /// No usage is read until `start()` has checked the Keychain, so macOS cannot
+    /// prompt before the onboarding window has explained why.
+    @ObservationIgnored private var keychainChecked = false
     var needsKeychainApproval: Bool { keychain.contains(where: \.needsApproval) }
 
     var refreshMinutes: Int {
@@ -234,11 +237,13 @@ final class Store {
     private func start() async {
         if ProcessInfo.processInfo.environment["AIU_JSON_FIXTURE"] == nil {
             await checkKeychain()
+            keychainChecked = true
             if keychain.contains(where: \.certainlyPrompts) {
                 OnboardingWindow.show(self)
                 return
             }
         }
+        keychainChecked = true
         await refresh()
     }
 
@@ -262,7 +267,7 @@ final class Store {
 
     /// Cheap to call often: aiu answers from its cache until an account's 5-minute spacing has passed.
     func refresh() async {
-        guard !loading, !onboardingOpen else { return }
+        guard keychainChecked, !loading, !onboardingOpen else { return }
         loading = true
         defer { loading = false }
         // Development aid: render a saved `aiu --json` instead of calling the CLI.
