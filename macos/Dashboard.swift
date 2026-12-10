@@ -434,24 +434,20 @@ struct DashboardDetailPane: View {
     }
 }
 
-enum DashboardSection: String, Hashable {
-    case dashboard, settings
+private extension View {
+    func statusBanner() -> some View {
+        font(.callout)
+            .lineLimit(3)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+    }
 }
 
-struct WindowFrameSaver: NSViewRepresentable {
-    let name: String
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            window.setFrameUsingName(name)
-            window.setFrameAutosaveName(name)
-        }
-        return view
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {}
+enum DashboardSection: String, Hashable {
+    case dashboard, settings
 }
 
 struct DashboardView: View {
@@ -482,6 +478,7 @@ struct DashboardView: View {
                 dashboard
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { status }
         .navigationTitle("AIU")
         .navigationSubtitle(subtitle)
         .toolbar {
@@ -503,10 +500,13 @@ struct DashboardView: View {
             .padding(20)
             .frame(width: 400)
         }
-        .background(WindowFrameSaver(name: "AIUDashboardWindow"))
         .onAppear {
             store.refreshIfStale()
             pickDefault()
+            if store.loginProvider != nil { adding = true }
+        }
+        .onChange(of: store.loginProvider) { _, pending in
+            adding = pending != nil
         }
         .onChange(of: store.accounts) { _, _ in pickDefault() }
     }
@@ -525,13 +525,25 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
         } else {
-            HStack(spacing: 0) {
+            HSplitView {
                 DashboardAccountList(selection: $selection)
-                    .frame(width: 400)
-                Divider()
+                    .frame(minWidth: 340, idealWidth: 400, maxWidth: 560, maxHeight: .infinity)
                 DashboardDetailPane(selection: $selection)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        if let error = store.lastError, !store.accounts.isEmpty {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .statusBanner()
+        } else if let notice = store.notice {
+            Label(notice, systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.secondary)
+                .statusBanner()
         }
     }
 
