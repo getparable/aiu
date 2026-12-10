@@ -125,9 +125,15 @@ account and daemon outcome without including credentials.
 
 ## Dashboard
 
-The window button in the menu bar panel opens the dashboard, a resizable window that remembers its size and position. Every account lists each of its limits with the quota left, a tick for the time left in the window, and a sparkline of how the limit has been spent against an even pace. Select an account for larger charts, banked reset controls and the switch, relink and remove actions. Settings is the second item in the sidebar.
+The window button in the menu bar panel opens the dashboard, a resizable window that remembers its size and position. The sidebar lists every account under its provider with the quota left in its tightest limit. **Overview** shows one card per provider, the resets coming next, and banked resets. Each bar shows the quota left in the provider's colour, hatches the part already spent, and marks where an even pace would stand.
 
-![The AIU dashboard window](docs/images/dashboard.png)
+![The dashboard overview](docs/images/dashboard.png)
+
+Select an account for its burn-down chart, a pace dial, every limit, banked reset controls, and the switch, relink and remove actions. The page opens on the account's tightest limit.
+
+![An account page in the dashboard](docs/images/dashboard-account.png)
+
+**Settings** sits at the bottom of the sidebar.
 
 ## Banked Codex resets
 
@@ -223,7 +229,9 @@ cmd/aiu            CLI entry point
 internal/core      tokens, OAuth, usage fetch, throttle, switch (tested with fakes)
 internal/cli       terminal rendering and commands
 macos/AIUBar.swift the SwiftUI panel — a front end that runs the bundled aiu binary
-macos/Dashboard.swift the dashboard window
+macos/Dashboard.swift the dashboard window, its sidebar and shared views
+macos/DashboardPages.swift the overview and account pages
+macos/SettingsPage.swift the window's settings page
 macos/icon         the app icon source (make icon)
 ```
 
