@@ -123,6 +123,12 @@ set `AIU_CODEX_BIN` to the executable path. Daemon commands use the same
 `CODEX_HOME` as the switched credentials. `aiu switch --json` reports the saved
 account and daemon outcome without including credentials.
 
+## Dashboard
+
+The window button in the menu bar panel opens the dashboard, a resizable window that remembers its size and position. Every account lists each of its limits with the quota left, a tick for the time left in the window, and a sparkline of how the limit has been spent against an even pace. Select an account for larger charts, banked reset controls and the switch, relink and remove actions. Settings is the second item in the sidebar.
+
+![The AIU dashboard window](docs/images/dashboard.png)
+
 ## Banked Codex resets
 
 Codex accounts also support [banked reset management](docs/banked-resets.md):
@@ -217,6 +223,7 @@ cmd/aiu            CLI entry point
 internal/core      tokens, OAuth, usage fetch, throttle, switch (tested with fakes)
 internal/cli       terminal rendering and commands
 macos/AIUBar.swift the SwiftUI panel — a front end that runs the bundled aiu binary
+macos/Dashboard.swift the dashboard window
 macos/icon         the app icon source (make icon)
 ```
 
