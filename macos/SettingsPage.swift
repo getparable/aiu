@@ -37,7 +37,8 @@ struct SettingsPage: View {
 
                 SettingsSection("Command Line") {
                     SettingsRow(symbol: "terminal", title: "Terminal command",
-                                detail: terminalDetail, detailColor: link.error == nil ? nil : DashPalette.warn) {
+                                detail: terminalDetail, detailColor: link.error == nil ? nil : DashPalette.warn,
+                                detailLineLimit: 1) {
                         if link.isInstalled {
                             Button("Remove") { Task { link = await CLILink.run("remove") } }
                         } else if link.canInstall {
@@ -127,11 +128,13 @@ struct SettingsPage: View {
         }
     }
 
+    /// One line from first paint to the `aiu link status` answer, so the row never
+    /// changes height: the most useful fact wins, and a long path truncates in the middle.
     private var terminalDetail: String {
         if let error = link.error { return error }
-        var lines = [link.detail.isEmpty ? "Adds ~/.local/bin/aiu for the terminal" : link.detail]
-        if link.isInstalled && !link.onPath { lines.append("~/.local/bin is not on your PATH — add it in your shell profile.") }
-        return lines.joined(separator: "\n")
+        if link.isInstalled && !link.onPath { return "~/.local/bin is not on your PATH. Add it in your shell profile." }
+        guard !link.detail.isEmpty else { return "Adds ~/.local/bin/aiu for the terminal" }
+        return link.detail.replacingOccurrences(of: NSHomeDirectory(), with: "~")
     }
 }
 
@@ -173,6 +176,7 @@ struct SettingsRow<Accessory: View, Below: View>: View {
     let title: String
     var detail: String?
     var detailColor: Color?
+    var detailLineLimit: Int?
     @ViewBuilder var accessory: Accessory
     @ViewBuilder var below: Below
 
@@ -189,8 +193,11 @@ struct SettingsRow<Accessory: View, Below: View>: View {
                         Text(detail)
                             .font(.callout)
                             .foregroundStyle(detailColor ?? .secondary)
+                            .lineLimit(detailLineLimit)
+                            .truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
+                            .help(detailLineLimit == nil ? "" : detail)
                     }
                 }
                 Spacer(minLength: 16)
@@ -207,8 +214,8 @@ struct SettingsRow<Accessory: View, Below: View>: View {
 
 extension SettingsRow where Below == EmptyView {
     init(symbol: String, title: String, detail: String? = nil, detailColor: Color? = nil,
-         @ViewBuilder accessory: () -> Accessory) {
+         detailLineLimit: Int? = nil, @ViewBuilder accessory: () -> Accessory) {
         self.init(symbol: symbol, title: title, detail: detail, detailColor: detailColor,
-                  accessory: accessory, below: { EmptyView() })
+                  detailLineLimit: detailLineLimit, accessory: accessory, below: { EmptyView() })
     }
 }
