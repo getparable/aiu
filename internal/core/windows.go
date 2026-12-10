@@ -12,13 +12,15 @@ import (
 
 // Window is one rate-limit window, normalised across providers and body shapes.
 type Window struct {
-	Key      string  `json:"key"`
-	Group    string  `json:"group"` // "session" (≤24h) or "weekly"
-	Label    string  `json:"label"`
-	Percent  float64 `json:"percent"`
-	Known    bool    `json:"known"` // false when the body carried no percentage
-	ResetsAt string  `json:"resetsAt,omitempty"`
-	Severity string  `json:"severity,omitempty"` // warning, critical or locked
+	Key      string         `json:"key"`
+	Group    string         `json:"group"` // "session" (≤24h) or "weekly"
+	Label    string         `json:"label"`
+	Percent  float64        `json:"percent"`
+	Known    bool           `json:"known"` // false when the body carried no percentage
+	ResetsAt string         `json:"resetsAt,omitempty"`
+	Severity string         `json:"severity,omitempty"` // warning, critical or locked
+	OpenedAt string         `json:"openedAt,omitempty"`
+	History  []HistoryPoint `json:"history,omitempty"`
 }
 
 // ResetTime parses ResetsAt; ok=false when there is none.

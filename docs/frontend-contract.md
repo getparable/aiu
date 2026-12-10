@@ -51,7 +51,7 @@ informational result after `hello` without executing the requested command.
 
 Successful status returns `accounts: []` for an empty store. Rows are the existing
 `aiu --json` shape; `windows[].known` is an additive boolean distinguishing an
-unknown percentage from zero. The frontend displays Go's `recommended`, `why`,
+unknown percentage from zero. A window with a reset time also carries additive `openedAt`, when its current period began, and optional `history`, readings Go recorded during that period as `{at, percent}` with `percent` used, oldest first and at most 48 points. The frontend displays Go's `recommended`, `why`,
 `canSwitch`, login state, stale messages, and usage values without recomputing them.
 Go-produced fixtures in `tests/fixtures/frontend` are decoded by the Swift model
 and copied into the Rust repository's contract tests.

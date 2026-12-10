@@ -476,6 +476,7 @@ type Result struct {
 	Err          string
 	NeedsLogin   bool
 	BankedResets *BankedResets `json:"bankedResets,omitempty"`
+	history      map[string][]historySample
 }
 
 // Snapshot is every tracked account plus who each CLI is signed in as.
@@ -613,6 +614,7 @@ func (c *Config) Collect(ctx context.Context, opts CollectOptions) (*Snapshot, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	c.recordHistory(results, c.now())
 	snap.Results = results
 	return snap, nil
 }
