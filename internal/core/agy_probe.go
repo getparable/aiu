@@ -139,6 +139,7 @@ func (c *Config) probeAgyForwarding(command string) bool {
 	if err := cmd.Start(); err != nil {
 		return false
 	}
+	pid := cmd.Process.Pid
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
@@ -147,6 +148,7 @@ func (c *Config) probeAgyForwarding(command string) bool {
 	defer func() {
 		cancel()
 		<-exited
+		killAgyProbeGroup(pid)
 	}()
 
 	acked := func() bool {
@@ -155,6 +157,7 @@ func (c *Config) probeAgyForwarding(command string) bool {
 	}
 	tick := time.NewTicker(agyProbePoll)
 	defer tick.Stop()
+	waitExited := exited
 	shellDone := false
 	var giveUpAt time.Time
 	for {
@@ -164,14 +167,15 @@ func (c *Config) probeAgyForwarding(command string) bool {
 		select {
 		case <-ctx.Done():
 			return acked()
-		case <-exited:
+		case <-waitExited:
+			waitExited = nil
 			shellDone = true
 		case <-tick.C:
 		}
 		// Renderers often background the hook (`( … | aiu hook agy ) &`), so
 		// the shell exiting is not the end: wait while anything it started
 		// is still alive, then a short grace for anything that escaped.
-		if shellDone && giveUpAt.IsZero() && !agyProbeGroupAlive(cmd) {
+		if shellDone && giveUpAt.IsZero() && !agyProbeGroupAlive(pid) {
 			giveUpAt = time.Now().Add(agyProbeGrace)
 		}
 		if !giveUpAt.IsZero() && time.Now().After(giveUpAt) {

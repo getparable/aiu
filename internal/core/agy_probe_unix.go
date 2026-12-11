@@ -35,6 +35,19 @@ func isolateAgyProbe(cmd *exec.Cmd) {
 
 // agyProbeGroupAlive reports whether any process in the probe's group (the
 // shell's backgrounded children included) is still running.
-func agyProbeGroupAlive(cmd *exec.Cmd) bool {
-	return cmd.Process != nil && syscall.Kill(-cmd.Process.Pid, 0) == nil
+func agyProbeGroupAlive(pid int) bool {
+	return pid > 0 && syscall.Kill(-pid, 0) == nil
+}
+
+// killAgyProbeGroup terminates any backgrounded children still running in the
+// probe's process group after the shell itself has exited.
+func killAgyProbeGroup(pid int) {
+	if !agyProbeGroupAlive(pid) {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for agyProbeGroupAlive(pid) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 }

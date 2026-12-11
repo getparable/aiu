@@ -762,6 +762,9 @@ func TestIngestAgyStatusLineProbePayload(t *testing.T) {
 }
 
 func TestAgyProbeReachesUserBinDirsMissingFromPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix user bin fallback PATH dirs and POSIX shell fixture")
+	}
 	home := agyProbeSandbox(t, false)
 	exe, err := os.Executable()
 	if err != nil {

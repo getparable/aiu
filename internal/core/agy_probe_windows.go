@@ -31,4 +31,6 @@ func isolateAgyProbe(cmd *exec.Cmd) {
 	}
 }
 
-func agyProbeGroupAlive(*exec.Cmd) bool { return false }
+func agyProbeGroupAlive(int) bool { return false }
+
+func killAgyProbeGroup(int) {}
