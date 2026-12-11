@@ -412,7 +412,7 @@ func (a *app) addAgy() error {
 	if err != nil {
 		return err
 	}
-	if st.CustomExisting {
+	if st.CustomExisting && !st.Configured {
 		fmt.Fprintf(a.stdout, "%s %s already has a custom statusLine command (%s) — left untouched\n",
 			a.p.yellow("!"), st.SettingsPath, st.ExistingCommand)
 		fmt.Fprintln(a.stdout, a.p.dim("   to keep your renderer and feed Antigravity usage into aiu, wrap both with:"))
@@ -420,6 +420,12 @@ func (a *app) addAgy() error {
 			fmt.Fprintln(a.stdout, "   "+a.p.cyan(line))
 		}
 		return fmt.Errorf("Antigravity CLI already has a custom statusLine command (%s) — left untouched; forward stdin to both `aiu hook agy` and your renderer", st.ExistingCommand)
+	}
+	if st.CustomExisting && st.Configured {
+		fmt.Fprintf(a.stdout, "%s %s custom statusLine command (%s) already forwards to `aiu hook agy` — left untouched\n",
+			a.p.green("✔"), a.p.tag(core.Antigravity), a.p.dim(st.ExistingCommand))
+		fmt.Fprintln(a.stdout, a.p.dim("   no credentials stored — usage appears automatically while `agy` runs"))
+		return nil
 	}
 	verb := "enabled"
 	if st.AlreadyConfigured {

@@ -250,18 +250,124 @@ func TestSetupAgyStatusLine(t *testing.T) {
 		t.Fatalf("custom settings.json was modified:\n%s", string(after))
 	}
 
-	// Custom wrapper/pipeline that includes `aiu hook agy` must also be preserved.
+	// Custom wrapper/pipeline that includes `aiu hook agy` must be preserved and recognized as configured.
 	wrapped := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"tee >(aiu hook agy) | ~/.gemini/antigravity-cli/custom.sh\"\n  }\n}\n"
 	if err := os.WriteFile(c.AgySettingsFile, []byte(wrapped), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st4, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-	if err != nil || !st4.CustomExisting || st4.Configured {
-		t.Fatalf("expected wrapped command treated as CustomExisting, got %+v, %v", st4, err)
+	if err != nil || !st4.CustomExisting || !st4.Configured || !st4.AlreadyConfigured {
+		t.Fatalf("expected wrapped command recognized as configured CustomExisting, got %+v, %v", st4, err)
+	}
+	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
+		t.Fatalf("expected AgyHookConfigured to recognize wrapped command, got %+v", cfgSt)
 	}
 	afterWrapped, _ := os.ReadFile(c.AgySettingsFile)
 	if string(afterWrapped) != wrapped {
 		t.Fatalf("wrapped custom statusLine was modified:\n%s", string(afterWrapped))
+	}
+}
+
+func TestSetupAgyStatusLineCustomForwardingScript(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	c := newAgyTestConfig(t, now)
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	scriptDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(c.AgySettingsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Custom script that forwards stdin to `aiu hook agy` via a shell variable.
+	forwardingScript := filepath.Join(scriptDir, "statusline.sh")
+	scriptBody := `#!/usr/bin/env bash
+input=$(cat)
+for _aiu in "$HOME/.local/bin/aiu" "$(command -v aiu 2>/dev/null)"; do
+  if [ -n "$_aiu" ] && [ -x "$_aiu" ]; then
+    (printf '%s' "$input" | "$_aiu" hook agy >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
+    break
+  fi
+done
+echo "custom statusline"
+`
+	if err := os.WriteFile(forwardingScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/statusline.sh\"\n  }\n}\n"
+	if err := os.WriteFile(c.AgySettingsFile, []byte(settingsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify re-opt-in clears IgnoredAgy for custom forwarding scripts.
+	if _, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RemoveAccount("agy:user@gmail.com", Antigravity); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil || saved != nil {
+		t.Fatalf("expected removed account to stay ignored, got saved=%+v err=%v", saved, err)
+	}
+
+	st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil || !st.Configured || !st.AlreadyConfigured || !st.CustomExisting {
+		t.Fatalf("expected forwarding script recognized as configured CustomExisting, got %+v, %v", st, err)
+	}
+	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
+		t.Fatalf("expected AgyHookConfigured to recognize forwarding script, got %+v", cfgSt)
+	}
+	after, _ := os.ReadFile(c.AgySettingsFile)
+	if string(after) != settingsJSON {
+		t.Fatalf("settings.json was modified for forwarding script:\n%s", string(after))
+	}
+	if saved, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil || saved == nil {
+		t.Fatalf("expected forwarding script SetupAgyStatusLine to clear ignored list, got saved=%+v err=%v", saved, err)
+	}
+
+	// 2. Interpreter-invoked forwarding script (e.g. `bash -e ~/.gemini/antigravity-cli/statusline.sh`).
+	bashSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"/usr/bin/env bash -e ~/.gemini/antigravity-cli/statusline.sh\"\n  }\n}\n"
+	if err := os.WriteFile(c.AgySettingsFile, []byte(bashSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
+		t.Fatalf("expected interpreter-invoked forwarding script recognized, got %+v", cfgSt)
+	}
+
+	// 3. Disabled custom forwarding script must remain unconfigured and untouched.
+	disabledSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/statusline.sh\",\n    \"enabled\": false\n  }\n}\n"
+	if err := os.WriteFile(c.AgySettingsFile, []byte(disabledSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stDisabled, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil || stDisabled.Configured || !stDisabled.CustomExisting {
+		t.Fatalf("expected disabled forwarding script reported as unconfigured CustomExisting, got %+v, %v", stDisabled, err)
+	}
+	if cfgSt := c.AgyHookConfigured(); cfgSt.Configured || !cfgSt.CustomExisting {
+		t.Fatalf("expected disabled forwarding script not configured, got %+v", cfgSt)
+	}
+
+	// 4. Script with only a commented-out `aiu hook agy` must NOT be treated as configured.
+	commentedScript := filepath.Join(scriptDir, "commented.sh")
+	commentedBody := "#!/usr/bin/env bash\n# printf '%s' \"$input\" | aiu hook agy\necho ok # aiu hook agy\n"
+	if err := os.WriteFile(commentedScript, []byte(commentedBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commentedSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/commented.sh\"\n  }\n}\n"
+	if err := os.WriteFile(c.AgySettingsFile, []byte(commentedSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stCommented, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil || stCommented.Configured || !stCommented.CustomExisting {
+		t.Fatalf("expected commented-out hook script treated as unconfigured CustomExisting, got %+v, %v", stCommented, err)
+	}
+	if cfgSt := c.AgyHookConfigured(); cfgSt.Configured || !cfgSt.CustomExisting {
+		t.Fatalf("expected commented-out hook script not configured, got %+v", cfgSt)
 	}
 }
 

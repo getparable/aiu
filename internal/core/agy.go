@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -18,6 +19,12 @@ const (
 	agyHookSubcmd    = "hook agy"
 	agyHookLockWait  = 100 * time.Millisecond
 	agyWriteInterval = 15 * time.Second
+	maxAgyScriptSize = 1 << 20
+)
+
+var (
+	agyAiuIdentRe = regexp.MustCompile(`(?i)(^|[^a-z0-9])aiu([^a-z0-9]|$)`)
+	agyHookArgsRe = regexp.MustCompile(`(?i)(^|[\s"'/(\[,;|&])hook["']?(?:\s*,\s*["']|\s+)(?:--provider(?:=|\s+|["']?\s*,\s*["']?))?(?:--)?(?:agy|antigravity)(?:["']?$|[\s"'|;&>)\],])`)
 )
 
 // AgyStatusLinePayload is the documented JSON payload Antigravity CLI pipes to a
@@ -439,6 +446,197 @@ func splitSimpleCommand(s string) ([]string, bool) {
 	return args, true
 }
 
+// customCommandInvokesAiuHook reports whether a non-standalone custom statusLine
+// command already forwards stdin to `aiu hook agy`, either inline (e.g. a shell
+// pipeline or wrapper) or inside the local script file it invokes.
+func customCommandInvokesAiuHook(cmd string) bool {
+	if textInvokesAiuAgyHook(cmd) {
+		return true
+	}
+	scriptPath := resolveStatusLineScriptPath(cmd)
+	if scriptPath == "" {
+		return false
+	}
+	info, err := os.Stat(scriptPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAgyScriptSize {
+		return false
+	}
+	data, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return false
+	}
+	sampleLen := min(len(data), 8192)
+	if bytes.IndexByte(data[:sampleLen], 0) >= 0 {
+		return false
+	}
+	return textInvokesAiuAgyHook(string(data))
+}
+
+func textInvokesAiuAgyHook(text string) bool {
+	hasAiu := false
+	hasHookArgs := false
+	for _, line := range strings.Split(text, "\n") {
+		cleaned := stripScriptComment(line)
+		if cleaned == "" {
+			continue
+		}
+		if !hasAiu && agyAiuIdentRe.MatchString(cleaned) {
+			hasAiu = true
+		}
+		if !hasHookArgs && agyHookArgsRe.MatchString(cleaned) {
+			hasHookArgs = true
+		}
+		if hasAiu && hasHookArgs {
+			return true
+		}
+	}
+	return false
+}
+
+func stripScriptComment(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "::") {
+		return ""
+	}
+	if len(trimmed) >= 3 && strings.EqualFold(trimmed[:3], "rem") && (len(trimmed) == 3 || trimmed[3] == ' ' || trimmed[3] == '\t') {
+		return ""
+	}
+	var quote rune
+	escaped := false
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if r == '\\' && quote == '"' {
+				escaped = true
+			} else if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			quote = r
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func resolveStatusLineScriptPath(cmd string) string {
+	args, ok := splitSimpleCommand(strings.TrimSpace(cmd))
+	if !ok || len(args) == 0 {
+		return ""
+	}
+	i := 0
+	for i < len(args) && isEnvAssignment(args[i]) {
+		i++
+	}
+	if i < len(args) && commandBaseName(args[i]) == "env" {
+		i++
+		for i < len(args) && (strings.HasPrefix(args[i], "-") || isEnvAssignment(args[i])) {
+			i++
+		}
+	}
+	if i >= len(args) {
+		return ""
+	}
+	if interp := commandBaseName(args[i]); isScriptInterpreter(interp) {
+		i++
+		for i < len(args) {
+			arg := args[i]
+			if arg == "--" {
+				i++
+				break
+			}
+			if isInlineCodeFlag(interp, arg) {
+				return ""
+			}
+			if strings.HasPrefix(arg, "-") || (interp == "cmd" && strings.HasPrefix(arg, "/")) {
+				i++
+				continue
+			}
+			break
+		}
+	}
+	if i >= len(args) {
+		return ""
+	}
+	return expandHomePath(args[i])
+}
+
+func commandBaseName(arg string) string {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(arg, `\`, "/")))
+	return strings.TrimSuffix(base, ".exe")
+}
+
+func isEnvAssignment(arg string) bool {
+	eq := strings.IndexByte(arg, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := arg[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isScriptInterpreter(name string) bool {
+	switch name {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish",
+		"python", "python3", "node", "ruby", "perl",
+		"pwsh", "powershell", "cmd":
+		return true
+	default:
+		return false
+	}
+}
+
+func isInlineCodeFlag(interp, arg string) bool {
+	lower := strings.ToLower(arg)
+	switch interp {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3":
+		return lower == "-c"
+	case "pwsh", "powershell":
+		return lower == "-c" || lower == "-command" || lower == "-encodedcommand" || lower == "-enc"
+	case "cmd":
+		return lower == "/c" || lower == "/k"
+	case "node", "ruby", "perl":
+		return lower == "-e" || lower == "-p" || lower == "--eval"
+	default:
+		return false
+	}
+}
+
+func expandHomePath(p string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	switch {
+	case p == "~":
+		return home
+	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
+		return filepath.Join(home, p[2:])
+	case strings.HasPrefix(p, "$HOME/"):
+		return filepath.Join(home, p[len("$HOME/"):])
+	case strings.HasPrefix(p, "${HOME}/"):
+		return filepath.Join(home, p[len("${HOME}/"):])
+	default:
+		return p
+	}
+}
+
 // AgyHookConfigured inspects Antigravity CLI's settings.json without modifying it.
 func (c *Config) AgyHookConfigured() *AgyHookStatus {
 	st := &AgyHookStatus{SettingsPath: c.AgySettingsFile}
@@ -458,15 +656,19 @@ func (c *Config) AgyHookConfigured() *AgyHookStatus {
 		return st
 	}
 	st.ExistingCommand = cmd
+	enabled := true
+	if b, ok := sl["enabled"].(bool); ok {
+		enabled = b
+	}
 	if isAiuAgyHookCommand(cmd) {
-		enabled := true
-		if b, ok := sl["enabled"].(bool); ok {
-			enabled = b
-		}
 		st.Configured = enabled
 		st.Command = cmd
 	} else {
 		st.CustomExisting = true
+		if customCommandInvokesAiuHook(cmd) {
+			st.Configured = enabled
+			st.Command = cmd
+		}
 	}
 	return st
 }
@@ -474,7 +676,9 @@ func (c *Config) AgyHookConfigured() *AgyHookStatus {
 // SetupAgyStatusLine configures Antigravity CLI's official statusLine hook in
 // ~/.gemini/antigravity-cli/settings.json with stack_with_default=true so the
 // built-in status line stays intact. If the user already has a custom non-AIU
-// statusLine command, it is left untouched and CustomExisting is reported.
+// statusLine command, it is left untouched and CustomExisting is reported; when
+// that custom command or script already forwards to `aiu hook agy`, Configured
+// and AlreadyConfigured are also reported and ignored accounts are cleared.
 func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	if c.AgySettingsFile == "" {
 		return nil, errors.New("Antigravity CLI settings path is not configured")
@@ -500,7 +704,25 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	}
 	if sl != nil {
 		existing := strings.TrimSpace(str(sl["command"]))
+		enabled := true
+		if b, ok := sl["enabled"].(bool); ok {
+			enabled = b
+		}
 		if existing != "" && !isAiuAgyHookCommand(existing) {
+			if enabled && customCommandInvokesAiuHook(existing) {
+				// Re-running `aiu add --agy` explicitly opts back in for previously removed accounts.
+				if err := c.clearIgnoredAgy(); err != nil {
+					return nil, err
+				}
+				return &AgyHookStatus{
+					Configured:        true,
+					AlreadyConfigured: true,
+					CustomExisting:    true,
+					SettingsPath:      c.AgySettingsFile,
+					Command:           existing,
+					ExistingCommand:   existing,
+				}, nil
+			}
 			return &AgyHookStatus{
 				Configured:      false,
 				CustomExisting:  true,
@@ -508,10 +730,6 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 				Command:         hookCmd,
 				ExistingCommand: existing,
 			}, nil
-		}
-		enabled := true
-		if b, ok := sl["enabled"].(bool); ok {
-			enabled = b
 		}
 		stacked, _ := sl["stack_with_default"].(bool)
 		if existing == hookCmd && enabled && stacked {

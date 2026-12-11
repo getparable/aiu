@@ -188,8 +188,11 @@ func frontendCommand(ctx context.Context, cfg *core.Config, opts *options, comma
 			if setupErr != nil {
 				return "", setupErr
 			}
-			if st.CustomExisting {
+			if st.CustomExisting && !st.Configured {
 				return "", errors.New("Antigravity CLI already has a custom statusLine command (" + st.ExistingCommand + "); add `aiu hook agy` to your script instead of overwriting it")
+			}
+			if st.CustomExisting && st.Configured {
+				return "Antigravity CLI custom statusLine already forwards to `aiu hook agy` — left untouched", nil
 			}
 			if st.AlreadyConfigured {
 				return "Antigravity CLI statusLine hook already enabled", nil

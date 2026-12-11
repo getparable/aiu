@@ -111,6 +111,43 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 	if err := a.add(context.Background()); err == nil || !strings.Contains(err.Error(), "custom statusLine") {
 		t.Fatalf("expected custom statusLine conflict error, got %v", err)
 	}
+
+	// 6. Custom statusLine script that already forwards to `aiu hook agy` succeeds cleanly without touching settings.json.
+	forwardingScript := filepath.Join(dir, "statusline.sh")
+	if err := writeTestFile(forwardingScript, "#!/usr/bin/env bash\ninput=$(cat)\nprintf '%s' \"$input\" | aiu hook agy >/dev/null 2>&1 &\necho ok\n"); err != nil {
+		t.Fatal(err)
+	}
+	forwardingSettings := `{"statusLine":{"type":"command","command":` + mustJSONQuote(t, forwardingScript) + `}}`
+	if err := writeTestFile(customCfg.AgySettingsFile, forwardingSettings); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	opts, _ = parse([]string{"add", "--agy"})
+	a = &app{cfg: customCfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
+	if err := a.add(context.Background()); err != nil {
+		t.Fatalf("add --agy with forwarding script failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "already forwards") {
+		t.Fatalf("unexpected add --agy output for forwarding script: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	opts, _ = parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
+	if code := runFrontend(opts, customCfg, strings.NewReader(""), &stdout); code != 0 {
+		t.Fatalf("frontend add --provider agy with forwarding script exited %d: %s", code, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), `"ok":true`) {
+		t.Fatalf("expected ok result from frontend add with forwarding script, got: %s", stdout.String())
+	}
+}
+
+func mustJSONQuote(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestResolveAiuHookBinaryPrefersUpgradeStablePath(t *testing.T) {
