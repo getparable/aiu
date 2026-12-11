@@ -468,6 +468,10 @@ func TestCollectAgyProfileRolloverBoundedWhenUpstreamResetStale(t *testing.T) {
 	if len(snap1.Results) != 1 || snap1.Results[0].Stale != "" {
 		t.Fatalf("expected fresh non-stale result after rollover poll, got %+v", snap1.Results)
 	}
+	ws1 := NormalizeWindows(snap1.Results[0].Usage, now)
+	if len(ws1) == 0 || ws1[0].Key != "gemini-5h" || ws1[0].Percent != 20 || ws1[0].ResetsAt != "" {
+		t.Fatalf("expected gemini-5h to keep 20%% used with empty ResetsAt on fresh elapsed reset, got %+v", ws1)
+	}
 
 	// 2. Subsequent Collect within MinFetchSpacing must NOT re-poll or mark stale despite upstream's elapsed reset_time.
 	now = t0.Add(2*time.Minute + 35*time.Second)
@@ -480,6 +484,10 @@ func TestCollectAgyProfileRolloverBoundedWhenUpstreamResetStale(t *testing.T) {
 	}
 	if len(snap2.Results) != 1 || snap2.Results[0].Stale != "" {
 		t.Fatalf("expected non-stale cached result within MinFetchSpacing, got %+v", snap2.Results)
+	}
+	ws2 := NormalizeWindows(snap2.Results[0].Usage, now)
+	if len(ws2) == 0 || ws2[0].Key != "gemini-5h" || ws2[0].Percent != 20 || ws2[0].ResetsAt != "" {
+		t.Fatalf("expected cached gemini-5h to keep 20%% used with empty ResetsAt, got %+v", ws2)
 	}
 
 	// 3. Once MinFetchSpacing elapses, Collect polls again normally.

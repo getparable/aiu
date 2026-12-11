@@ -283,8 +283,12 @@ func agyWindows(body map[string]any, now time.Time) []Window {
 		}
 		if hasReset {
 			if !resetAt.After(now) {
-				// Window rolled over since the last passive statusLine reading.
-				w.Percent = 0
+				// Window rolled over since the reading was captured. If upstream
+				// already reported an elapsed reset_time on a fresh reading, keep
+				// the reported percentage and omit the past ResetsAt.
+				if fetchedAt.IsZero() || resetAt.After(fetchedAt) {
+					w.Percent = 0
+				}
 			} else {
 				w.ResetsAt = resetAt.UTC().Format(time.RFC3339)
 			}

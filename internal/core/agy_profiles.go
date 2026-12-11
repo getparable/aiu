@@ -495,7 +495,7 @@ func (c *Config) storeAgyProfileUsage(r *Record, quota map[string]AgyQuotaBucket
 		env := agyUsageEnvelope{
 			Source:    agyUsageSource,
 			PlanTier:  planTier,
-			FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339),
+			FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339Nano),
 			Quota:     quota,
 		}
 		raw, err := json.Marshal(env)
@@ -647,7 +647,7 @@ func (c *Config) fillAgyProfileResult(ctx context.Context, res *Result, cached *
 	env := agyUsageEnvelope{
 		Source:    agyUsageSource,
 		PlanTier:  res.Record.PlanType,
-		FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339),
+		FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339Nano),
 		Quota:     quota,
 	}
 	if raw, marshalErr := json.Marshal(env); marshalErr == nil {
