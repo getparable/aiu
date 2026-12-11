@@ -245,8 +245,14 @@ func removeIgnoredAgy(idx *Index, email string) {
 	idx.IgnoredAgy = kept
 }
 
-func (c *Config) clearIgnoredAgy() error {
-	return withFileLock(c.indexLockFile(), func() error {
+func (c *Config) clearIgnoredAgy(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return withFileLockContext(ctx, c.indexLockFile(), lockWait, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		idx, err := c.LoadIndex()
 		if err != nil {
 			return err
@@ -562,7 +568,7 @@ func (c *Config) SetupAgyStatusLineContext(ctx context.Context, aiuBin string) (
 		stacked, _ := sl["stack_with_default"].(bool)
 		if existing == hookCmd && enabled && stacked {
 			// Re-running `aiu add --agy` explicitly opts back in for previously removed accounts.
-			if err := c.clearIgnoredAgy(); err != nil {
+			if err := c.clearIgnoredAgy(ctx); err != nil {
 				return nil, err
 			}
 			return &AgyHookStatus{
@@ -595,7 +601,7 @@ func (c *Config) SetupAgyStatusLineContext(ctx context.Context, aiuBin string) (
 	if err := writeAtomicFile(c.AgySettingsFile, append(out, '\n'), false, true); err != nil {
 		return nil, err
 	}
-	if err := c.clearIgnoredAgy(); err != nil {
+	if err := c.clearIgnoredAgy(ctx); err != nil {
 		return nil, err
 	}
 	return &AgyHookStatus{
@@ -627,7 +633,7 @@ func (c *Config) adoptCustomAgyStatusLine(ctx context.Context, existing, hookCmd
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := c.recordAgyForwarding(existing, proven); err != nil {
+	if err := c.recordAgyForwarding(ctx, existing, proven); err != nil {
 		return nil, err
 	}
 	if proven {

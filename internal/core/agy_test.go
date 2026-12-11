@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -783,5 +784,40 @@ func TestAgyProbeReachesUserBinDirsMissingFromPath(t *testing.T) {
 	}
 	if got, want := agyProbePath(filepath.Join(home, ".local", "bin")+":/bin"), filepath.Join(home, ".local", "bin")+":/bin:"+filepath.Dir(exe); got != want {
 		t.Fatalf("agyProbePath = %q, want %q", got, want)
+	}
+}
+
+func TestRecordAgyForwardingHonorsContextCancelWhileLockHeld(t *testing.T) {
+	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
+	if err := c.saveIndex(&Index{Version: 1, IgnoredAgy: []string{"ignored@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	release := holdTestLock(t, c.indexLockFile())
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(100*time.Millisecond, cancel)
+	defer timer.Stop()
+
+	start := time.Now()
+	err := c.recordAgyForwarding(ctx, "custom.sh", true)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled while lock held, got %v", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("recordAgyForwarding waited too long after cancel: %s", elapsed)
+	}
+	release()
+
+	idx, err := c.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.AgyForwarder != nil {
+		t.Fatalf("cancelled recordAgyForwarding must not write AgyForwarder: %+v", idx.AgyForwarder)
+	}
+	if len(idx.IgnoredAgy) != 1 || idx.IgnoredAgy[0] != "ignored@example.com" {
+		t.Fatalf("cancelled recordAgyForwarding must preserve IgnoredAgy: %+v", idx.IgnoredAgy)
 	}
 }

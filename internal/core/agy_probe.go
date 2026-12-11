@@ -279,8 +279,14 @@ func (c *Config) agyForwardingProven(command string) bool {
 // recordAgyForwarding stores (proven) or withdraws (!proven) the attestation
 // for command. A proven forwarder is an explicit re-opt-in, so it also clears
 // IgnoredAgy exactly as installing the standalone hook does.
-func (c *Config) recordAgyForwarding(command string, proven bool) error {
-	return withFileLock(c.indexLockFile(), func() error {
+func (c *Config) recordAgyForwarding(ctx context.Context, command string, proven bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return withFileLockContext(ctx, c.indexLockFile(), lockWait, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		idx, err := c.LoadIndex()
 		if err != nil {
 			return err
