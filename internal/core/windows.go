@@ -465,12 +465,18 @@ type LoginHealth struct {
 func HealthOf(res *Result, now time.Time) LoginHealth {
 	r := res.Record
 	if r.Provider.IsPassive() {
+		if res.NeedsLogin {
+			return LoginHealth{"expired", "agy profile signed out — run `aiu login --agy`"}
+		}
 		if res.FetchedAt > 0 {
 			age := now.Sub(msToTime(res.FetchedAt))
 			if age < time.Minute {
 				return LoginHealth{"ok", "updated just now via agy"}
 			}
 			return LoginHealth{"ok", "updated " + FormatRelative(age) + " ago via agy"}
+		}
+		if r.AgyProfile != "" {
+			return LoginHealth{"ok", "tracked via agy profile"}
 		}
 		return LoginHealth{"ok", "tracked via agy statusLine"}
 	}

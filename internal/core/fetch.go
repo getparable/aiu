@@ -557,6 +557,10 @@ func (c *Config) Collect(ctx context.Context, opts CollectOptions) (*Snapshot, e
 			results[i] = res
 			if r.Provider.IsPassive() {
 				e := cachedUsage[r.StoreKey()]
+				if r.Provider == Antigravity && r.AgyProfile != "" {
+					c.fillAgyProfileResult(ctx, res, e)
+					return
+				}
 				if e == nil || len(e.Usage) == 0 {
 					res.Stale = "waiting for first reading from agy statusLine"
 					return

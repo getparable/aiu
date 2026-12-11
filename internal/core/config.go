@@ -7,6 +7,7 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -139,6 +140,7 @@ type Config struct {
 	ClaudeGlobalConfig string // .claude.json with the cached oauthAccount block
 	CodexHome       string
 	CodexBinary     string // optional executable override; otherwise discover Codex
+	AgyBinary       string // optional executable override; otherwise discover agy
 	AgySettingsFile string // ~/.gemini/antigravity-cli/settings.json for statusLine hook setup
 	// Budgets for the graceful and forcing `daemon restart` attempts; zero uses
 	// the defaults in codex_daemon.go.
@@ -157,10 +159,11 @@ type Config struct {
 	CodexAuthorizeURL         string
 	ReleaseAPIURL             string
 
-	HTTP *http.Client
-	Now  func() time.Time
-	Warn func(string)
-	Info func(string)
+	HTTP   *http.Client
+	Now    func() time.Time
+	Warn   func(string)
+	Info   func(string)
+	RunAgy func(ctx context.Context, profileDir string, args []string, streams AgyExecIO) ([]byte, error)
 }
 
 // DefaultConfig resolves paths the way Claude Code and Codex do.
@@ -174,6 +177,7 @@ func DefaultConfig() *Config {
 
 		CodexHome:       envOr("CODEX_HOME", filepath.Join(home, ".codex")),
 		CodexBinary:     os.Getenv("AIU_CODEX_BIN"),
+		AgyBinary:       os.Getenv("AIU_AGY_BIN"),
 		AgySettingsFile: envOr("AIU_AGY_SETTINGS", filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")),
 
 		ClaudeUsageURL:            "https://api.anthropic.com/api/oauth/usage",
