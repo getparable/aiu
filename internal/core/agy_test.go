@@ -480,6 +480,39 @@ print("ok")
 			wantConfigured: true,
 		},
 		{
+			name:     "python script calling multiline subprocess array",
+			filename: "hook-multiline.py",
+			body: `#!/usr/bin/env python3
+import subprocess, sys
+data = sys.stdin.read()
+subprocess.run([
+    "aiu",
+    "hook", # forward to aiu
+    "agy",
+], input=data, text=True)
+print("ok")
+`,
+			wantConfigured: true,
+		},
+		{
+			name:     "python script with commented-out multiline subprocess array",
+			filename: "hook-multiline-commented.py",
+			body: `#!/usr/bin/env python3
+# subprocess.run([
+#     "aiu",
+#     "hook",
+#     "agy",
+# ])
+args = [
+    "aiu",
+    # "hook",
+    "agy",
+]
+print("ok")
+`,
+			wantConfigured: false,
+		},
+		{
 			name:     "python script only printing text",
 			filename: "print-only.py",
 			body: `#!/usr/bin/env python3

@@ -486,10 +486,17 @@ func shellTextInvokesAiuHook(text string, allowSubprocessArrays bool, depth int)
 	}
 	aiuVars := map[string]bool{}
 	var pending strings.Builder
+	var cleanedDoc strings.Builder
 	for _, rawLine := range strings.Split(text, "\n") {
 		cleaned := stripScriptComment(strings.TrimSuffix(rawLine, "\r"))
 		if strings.TrimSpace(cleaned) == "" {
 			continue
+		}
+		if allowSubprocessArrays {
+			if cleanedDoc.Len() > 0 {
+				cleanedDoc.WriteByte('\n')
+			}
+			cleanedDoc.WriteString(cleaned)
 		}
 		if pending.Len() > 0 {
 			pending.WriteByte(' ')
@@ -502,25 +509,27 @@ func shellTextInvokesAiuHook(text string, allowSubprocessArrays bool, depth int)
 		pending.WriteString(cleaned)
 		stmt := pending.String()
 		pending.Reset()
-		if statementInvokesAiuHook(stmt, aiuVars, allowSubprocessArrays, depth) {
+		if statementInvokesAiuHook(stmt, aiuVars, depth) {
 			return true
 		}
 	}
 	if pending.Len() > 0 {
-		return statementInvokesAiuHook(pending.String(), aiuVars, allowSubprocessArrays, depth)
+		if statementInvokesAiuHook(pending.String(), aiuVars, depth) {
+			return true
+		}
+	}
+	if allowSubprocessArrays && cleanedDoc.Len() > 0 && agySubprocessCallRe.MatchString(cleanedDoc.String()) {
+		return true
 	}
 	return false
 }
 
-func statementInvokesAiuHook(stmt string, aiuVars map[string]bool, allowSubprocessArrays bool, depth int) bool {
+func statementInvokesAiuHook(stmt string, aiuVars map[string]bool, depth int) bool {
 	if m := agyForLoopRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
 		aiuVars[m[1]] = true
 	}
 	if m := agyVarAssignRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
 		aiuVars[m[1]] = true
-	}
-	if allowSubprocessArrays && agySubprocessCallRe.MatchString(stmt) {
-		return true
 	}
 	for _, tokens := range extractShellCommands(stmt) {
 		if code, isInline := extractInlineShellCode(tokens); isInline {
