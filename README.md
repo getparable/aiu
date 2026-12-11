@@ -78,6 +78,8 @@ aiu --json                     # for scripts and status bars
 
 For a second account, sign in from a private browser window so the sign-in page does not reuse the account your browser is already logged in to.
 
+If Antigravity CLI already has a custom `statusLine` command, `aiu add --agy` never rewrites it. Instead it runs that command once with a synthetic probe payload (`AIU_AGY_PROBE=1` set) to verify it forwards stdin to `aiu hook agy`; if it does, AIU records an attestation for that command and enables tracking without touching Antigravity's settings. Re-run `aiu add --agy` after editing a custom script.
+
 If an account's stored tokens expire or fall out of sync, choose **Relink with Browser**
 from its `…` menu in the Mac app. Expired accounts also show a relink button on the
 card. Authorize using that account's current browser session; Copy Link lets you

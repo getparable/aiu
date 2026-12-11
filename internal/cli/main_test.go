@@ -11,6 +11,10 @@ import (
 // is a Keychain prompt, and every write replaces their session. Subprocess
 // helpers inherit the override through os.Environ.
 func TestMain(m *testing.M) {
+	// Lets the test binary stand in for an installed `aiu` in statusLine probes.
+	if os.Getenv("AIU_CLI_FAKE_AIU") == "1" {
+		os.Exit(Run(os.Args[1:]))
+	}
 	_ = os.Setenv("AIU_CLAUDE_SERVICE", "aiu-test-never-real")
 	os.Exit(m.Run())
 }

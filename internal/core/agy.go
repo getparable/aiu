@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,8 @@ type AgyStatusLinePayload struct {
 	Email    string                    `json:"email"`
 	PlanTier string                    `json:"plan_tier,omitempty"`
 	Quota    map[string]AgyQuotaBucket `json:"quota,omitempty"`
+	// Probe is set only by AIU's own setup probe (see agy_probe.go).
+	Probe string `json:"aiu_probe,omitempty"`
 }
 
 // AgyQuotaBucket is one entry in Antigravity CLI's statusLine quota map.
@@ -51,6 +54,7 @@ type AgyHookStatus struct {
 	Configured        bool   `json:"configured"`
 	AlreadyConfigured bool   `json:"alreadyConfigured,omitempty"`
 	CustomExisting    bool   `json:"customExisting,omitempty"`
+	Disabled          bool   `json:"disabled,omitempty"` // statusLine has "enabled": false
 	SettingsPath      string `json:"settingsPath"`
 	Command           string `json:"command"`
 	ExistingCommand   string `json:"existingCommand,omitempty"`
@@ -72,6 +76,10 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 	var payload AgyStatusLinePayload
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return nil, fmt.Errorf("invalid Antigravity statusLine JSON: %w", err)
+	}
+	if payload.Probe != "" {
+		// A setup probe, not a reading: acknowledge it and ingest nothing.
+		return nil, c.ackAgyProbe(payload.Probe)
 	}
 	email := strings.TrimSpace(payload.Email)
 	if email == "" {
@@ -237,16 +245,30 @@ func removeIgnoredAgy(idx *Index, email string) {
 	idx.IgnoredAgy = kept
 }
 
-func (c *Config) clearIgnoredAgy() error {
-	return withFileLock(c.indexLockFile(), func() error {
+func (c *Config) clearIgnoredAgy(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return withFileLockContext(ctx, c.indexLockFile(), lockWait, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		idx, err := c.LoadIndex()
 		if err != nil {
 			return err
 		}
-		if len(idx.IgnoredAgy) == 0 {
+		changed := false
+		if len(idx.IgnoredAgy) > 0 {
+			idx.IgnoredAgy = nil
+			changed = true
+		}
+		if idx.AgyForwarder != nil && idx.AgyForwarder.SettingsPath == c.AgySettingsFile {
+			idx.AgyForwarder = nil
+			changed = true
+		}
+		if !changed {
 			return nil
 		}
-		idx.IgnoredAgy = nil
 		return c.saveIndex(idx)
 	})
 }
@@ -473,24 +495,48 @@ func (c *Config) AgyHookConfigured() *AgyHookStatus {
 		return st
 	}
 	st.ExistingCommand = cmd
+	enabled := agyStatusLineEnabled(sl)
+	st.Disabled = !enabled
 	if isAiuAgyHookCommand(cmd) {
-		enabled := true
-		if b, ok := sl["enabled"].(bool); ok {
-			enabled = b
-		}
 		st.Configured = enabled
 		st.Command = cmd
-	} else {
-		st.CustomExisting = true
+		return st
+	}
+	// A custom command counts only when `aiu add --agy` proved this exact
+	// command string forwards to `aiu hook agy`. Nothing is run or parsed here.
+	st.CustomExisting = true
+	if enabled && c.agyForwardingProven(cmd) {
+		st.Configured = true
+		st.Command = cmd
 	}
 	return st
+}
+
+func agyStatusLineEnabled(sl map[string]any) bool {
+	if b, ok := sl["enabled"].(bool); ok {
+		return b
+	}
+	return true
 }
 
 // SetupAgyStatusLine configures Antigravity CLI's official statusLine hook in
 // ~/.gemini/antigravity-cli/settings.json with stack_with_default=true so the
 // built-in status line stays intact. If the user already has a custom non-AIU
-// statusLine command, it is left untouched and CustomExisting is reported.
+// statusLine command, it is left untouched and CustomExisting is reported; it
+// is also reported Configured when a probe proves it forwards to `aiu hook agy`.
 func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
+	return c.SetupAgyStatusLineContext(context.Background(), aiuBin)
+}
+
+// SetupAgyStatusLineContext configures Antigravity CLI's official statusLine
+// hook while honoring caller cancellation during custom-command probing.
+func (c *Config) SetupAgyStatusLineContext(ctx context.Context, aiuBin string) (*AgyHookStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.AgySettingsFile == "" {
 		return nil, errors.New("Antigravity CLI settings path is not configured")
 	}
@@ -515,23 +561,14 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	}
 	if sl != nil {
 		existing := strings.TrimSpace(str(sl["command"]))
+		enabled := agyStatusLineEnabled(sl)
 		if existing != "" && !isAiuAgyHookCommand(existing) {
-			return &AgyHookStatus{
-				Configured:      false,
-				CustomExisting:  true,
-				SettingsPath:    c.AgySettingsFile,
-				Command:         hookCmd,
-				ExistingCommand: existing,
-			}, nil
-		}
-		enabled := true
-		if b, ok := sl["enabled"].(bool); ok {
-			enabled = b
+			return c.adoptCustomAgyStatusLine(ctx, existing, hookCmd, enabled)
 		}
 		stacked, _ := sl["stack_with_default"].(bool)
 		if existing == hookCmd && enabled && stacked {
 			// Re-running `aiu add --agy` explicitly opts back in for previously removed accounts.
-			if err := c.clearIgnoredAgy(); err != nil {
+			if err := c.clearIgnoredAgy(ctx); err != nil {
 				return nil, err
 			}
 			return &AgyHookStatus{
@@ -564,7 +601,7 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	if err := writeAtomicFile(c.AgySettingsFile, append(out, '\n'), false, true); err != nil {
 		return nil, err
 	}
-	if err := c.clearIgnoredAgy(); err != nil {
+	if err := c.clearIgnoredAgy(ctx); err != nil {
 		return nil, err
 	}
 	return &AgyHookStatus{
@@ -572,6 +609,39 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 		SettingsPath: c.AgySettingsFile,
 		Command:      hookCmd,
 	}, nil
+}
+
+// adoptCustomAgyStatusLine never modifies settings.json. An enabled custom
+// command is run once with a probe payload; if `aiu hook agy` acknowledges it,
+// the command is attested and reported as configured. A disabled command is
+// not run, because Antigravity would not run it either.
+func (c *Config) adoptCustomAgyStatusLine(ctx context.Context, existing, hookCmd string, enabled bool) (*AgyHookStatus, error) {
+	st := &AgyHookStatus{
+		CustomExisting:  true,
+		Disabled:        !enabled,
+		SettingsPath:    c.AgySettingsFile,
+		Command:         hookCmd,
+		ExistingCommand: existing,
+	}
+	if !enabled {
+		return st, nil
+	}
+	proven, err := c.probeAgyForwarding(ctx, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.recordAgyForwarding(ctx, existing, proven); err != nil {
+		return nil, err
+	}
+	if proven {
+		st.Configured = true
+		st.AlreadyConfigured = true
+		st.Command = existing
+	}
+	return st, nil
 }
 
 // agyHasRolledOver reports whether any quota bucket in raw had a reset_time in the past.

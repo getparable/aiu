@@ -97,6 +97,9 @@ type Index struct {
 	Version    int           `json:"version"`
 	Accounts   []*IndexEntry `json:"accounts"`
 	IgnoredAgy []string      `json:"ignoredAgy,omitempty"` // Antigravity emails explicitly removed by the user
+	// AgyForwarder attests a custom Antigravity statusLine command proven to
+	// forward to `aiu hook agy` (see agy_probe.go).
+	AgyForwarder *AgyForwarder `json:"agyForwarder,omitempty"`
 }
 
 // LoadIndex reads the account list; no file is an empty list.
