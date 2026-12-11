@@ -157,6 +157,76 @@ func mustJSONQuote(t *testing.T, s string) string {
 	return string(b)
 }
 
+func TestAgyCLILoginProfileAndList(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	resetAt := now.Add(4 * time.Hour).Format(time.RFC3339)
+
+	var gotLoginArgs []string
+	cfg := &core.Config{
+		Dir:             filepath.Join(dir, "aiu"),
+		AgySettingsFile: filepath.Join(dir, "antigravity-cli", "settings.json"),
+		Now:             func() time.Time { return now },
+		Warn:            func(string) {},
+		Info:            func(string) {},
+		RunAgy: func(_ context.Context, _ string, args []string, _ core.AgyExecIO) ([]byte, error) {
+			switch {
+			case len(args) >= 1 && args[0] == "login" && (len(args) == 1 || args[1] != "--status"):
+				gotLoginArgs = append([]string(nil), args...)
+				return nil, nil
+			case len(args) == 2 && args[0] == "login" && args[1] == "--status":
+				return []byte("Signed in as second@gmail.com (Google OAuth).\n"), nil
+			case len(args) == 2 && args[0] == "usage" && args[1] == "--json":
+				return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.7,"reset_time":"` + resetAt + `"}]}]}}}`), nil
+			default:
+				return nil, os.ErrInvalid
+			}
+		},
+	}
+
+	opts, err := parse([]string{"login", "--agy", "--label", "secondary", "--no-open"})
+	if err != nil {
+		t.Fatalf("parse login --agy: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	a := &app{cfg: cfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
+	if err := a.login(context.Background()); err != nil {
+		t.Fatalf("login --agy failed: %v", err)
+	}
+	if len(gotLoginArgs) != 2 || gotLoginArgs[0] != "login" || gotLoginArgs[1] != "--no-browser" {
+		t.Fatalf("expected agy login --no-browser, got %v", gotLoginArgs)
+	}
+	if !strings.Contains(stdout.String(), "second@gmail.com") || !strings.Contains(stdout.String(), "isolated agy profile") {
+		t.Fatalf("unexpected login --agy output: %q", stdout.String())
+	}
+
+	// `aiu --agy --json` returns the profile-backed account with live windows.
+	stdout.Reset()
+	opts, _ = parse([]string{"--agy", "--json"})
+	a = &app{cfg: cfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
+	if err := a.status(context.Background()); err != nil {
+		t.Fatalf("status --agy --json failed: %v", err)
+	}
+	var rows []jsonAccount
+	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
+		t.Fatalf("decode json: %v\n%s", err, stdout.String())
+	}
+	if len(rows) != 1 || rows[0].Email != "second@gmail.com" || rows[0].Label != "secondary" || len(rows[0].Windows) != 1 || rows[0].Windows[0].Percent != 30 {
+		t.Fatalf("unexpected rows: %+v", rows)
+	}
+
+	// `aiu list --agy` identifies the account as profile-backed.
+	stdout.Reset()
+	opts, _ = parse([]string{"list", "--agy"})
+	a = &app{cfg: cfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
+	if err := a.list(context.Background()); err != nil {
+		t.Fatalf("list --agy failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "via agy profile") {
+		t.Fatalf("expected 'via agy profile' in list output, got %q", stdout.String())
+	}
+}
+
 func TestResolveAiuHookBinaryPrefersUpgradeStablePath(t *testing.T) {
 	cellarExe := "/opt/homebrew/Cellar/aiu/0.4.0/AIU.app/Contents/MacOS/aiu"
 	got := resolveAiuHookBinaryFrom("/Users/dev", cellarExe, func(p string) bool {

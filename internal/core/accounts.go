@@ -394,8 +394,11 @@ func (c *Config) RemoveAccount(target string, provider Provider) (*IndexEntry, e
 		return nil, err
 	}
 	c.cacheDelete(storeKey(e.Provider, e.Email, e.Org))
-	if e.Provider == Antigravity && c.AgyActiveEmail() == e.Email {
-		c.cacheDelete(agyActiveKey)
+	if e.Provider == Antigravity {
+		c.removeAgyProfileDir(e.AgyProfile)
+		if c.AgyActiveEmail() == e.Email {
+			c.cacheDelete(agyActiveKey)
+		}
 	}
 	return e, nil
 }

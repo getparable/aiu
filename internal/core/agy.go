@@ -231,6 +231,21 @@ func isIgnoredAgy(idx *Index, email string) bool {
 	return false
 }
 
+func removeIgnoredAgy(idx *Index, email string) {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" || len(idx.IgnoredAgy) == 0 {
+		return
+	}
+	kept := idx.IgnoredAgy[:0]
+	for _, existing := range idx.IgnoredAgy {
+		if strings.ToLower(strings.TrimSpace(existing)) == norm {
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	idx.IgnoredAgy = kept
+}
+
 func (c *Config) clearIgnoredAgy() error {
 	return withFileLock(c.indexLockFile(), func() error {
 		idx, err := c.LoadIndex()

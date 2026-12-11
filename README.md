@@ -3,7 +3,7 @@
 Rate limits and reset times for **Claude** (Pro/Max), **ChatGPT/Codex**, and **Google Antigravity (`agy`)** accounts in one place — as a CLI and a Liquid Glass Mac app with an optional menu bar icon on macOS 26.
 
 - Live 5-hour and weekly windows per Claude and Codex account, straight from the endpoints `/usage` and `/status` use.
-- **ToS-safe Antigravity (`agy`) tracking:** reads quota snapshots via Antigravity CLI's official `statusLine` hook (`aiu add --agy`). AIU never stores Google OAuth tokens, calls undocumented Google endpoints, or switches Antigravity accounts.
+- **ToS-safe Antigravity (`agy`) tracking:** reads quota snapshots via Antigravity CLI's official `statusLine` hook (`aiu add --agy`), and supports multiple Antigravity accounts via isolated `agy` CLI profiles (`aiu login --agy`). AIU never stores Google OAuth tokens, calls undocumented Google endpoints, or switches your primary Antigravity account.
 - Keeps its own copy of each Claude and Codex account's login, so signing Claude Code or Codex into another account never loses one.
 - `aiu switch` points Claude Code or Codex's saved login at any tracked account. Running Claude Code sessions follow within about 30 seconds. AIU restarts a running Codex daemon so connected terminals can reconnect with the selected account.
 
@@ -63,6 +63,7 @@ icon remains available when the Dock icon is hidden.
 aiu add                        # track the account Claude Code is signed in to
 aiu add --codex                # track the account Codex is signed in to
 aiu add --agy                  # enable Antigravity CLI's official statusLine hook (read-only)
+aiu login --agy [--label NAME] # sign in to another Antigravity account in an isolated agy profile (read-only)
 aiu login --label work         # browser sign-in for another Claude account
 aiu login --codex              # …or another ChatGPT account
 aiu                            # all accounts, all windows, reset times
