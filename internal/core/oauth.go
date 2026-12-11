@@ -349,7 +349,7 @@ func (c *Config) BeginLogin(opts LoginOptions) (*LoginSession, error) {
 		opts.Provider = entry.Provider
 	}
 	if opts.Provider.IsPassive() {
-		return nil, fmt.Errorf("%s is tracked passively via %s's statusLine hook (no OAuth credentials stored) — run `aiu add --agy` instead", opts.Provider.Name(), opts.Provider.Client())
+		return nil, fmt.Errorf("%s is tracked via %s's statusLine hook or isolated CLI profiles (no OAuth credentials stored by aiu) — run `aiu add --agy` or `aiu login --agy` instead", opts.Provider.Name(), opts.Provider.Client())
 	}
 	verifier, challenge, state := pkce()
 	s := &LoginSession{Provider: opts.Provider, verifier: verifier, state: state, Manual: opts.Manual, target: target}

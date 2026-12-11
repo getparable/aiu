@@ -21,6 +21,7 @@ type Record struct {
 	SubscriptionType      string         `json:"subscriptionType,omitempty"`
 	RateLimitTier         string         `json:"rateLimitTier,omitempty"`
 	PlanType              string         `json:"planType,omitempty"`
+	AgyProfile            string         `json:"agyProfile,omitempty"`
 	AccountID             string         `json:"accountId,omitempty"`
 	UserID                string         `json:"userId,omitempty"`
 	OrgUUID               string         `json:"orgUuid,omitempty"`
@@ -77,9 +78,10 @@ type IndexEntry struct {
 	// address can hold two of either, each with its own limits.
 	Org      string   `json:"org,omitempty"`
 	OrgName  string   `json:"orgName,omitempty"`
-	Provider Provider `json:"provider"`
-	PlanType string   `json:"planType,omitempty"` // non-secret plan tier for passive providers
-	AddedAt  string   `json:"addedAt,omitempty"`
+	Provider   Provider `json:"provider"`
+	PlanType   string   `json:"planType,omitempty"`   // non-secret plan tier for passive providers
+	AgyProfile string   `json:"agyProfile,omitempty"` // isolated HOME dir name under <Dir>/agy-profiles/
+	AddedAt    string   `json:"addedAt,omitempty"`
 }
 
 // Describe names an account for an error message.
@@ -227,14 +229,19 @@ func (c *Config) LoadRecords(idx *Index) ([]*Record, error) {
 	out := make([]*Record, 0, len(idx.Accounts))
 	for _, e := range idx.Accounts {
 		if e.Provider.IsPassive() {
+			source := "statusline"
+			if e.AgyProfile != "" {
+				source = "agy-profile"
+			}
 			out = append(out, &Record{
-				Provider: e.Provider,
-				Email:    e.Email,
-				Label:    e.Label,
-				OrgUUID:  e.Org,
-				OrgName:  e.OrgName,
-				PlanType: e.PlanType,
-				Source:   "statusline",
+				Provider:   e.Provider,
+				Email:      e.Email,
+				Label:      e.Label,
+				OrgUUID:    e.Org,
+				OrgName:    e.OrgName,
+				PlanType:   e.PlanType,
+				AgyProfile: e.AgyProfile,
+				Source:     source,
 			})
 			continue
 		}

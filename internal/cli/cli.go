@@ -465,6 +465,9 @@ func (a *app) login(ctx context.Context) error {
 		}
 		pr = entry.Provider
 	}
+	if pr == core.Antigravity {
+		return a.loginAgy(ctx, selector)
+	}
 	if pr == core.Codex && a.opts.readOnly {
 		fmt.Fprintln(a.stdout, a.p.dim("--readonly applies to Claude logins only"))
 	}
@@ -519,6 +522,39 @@ func (a *app) login(ctx context.Context) error {
 	return nil
 }
 
+func (a *app) loginAgy(ctx context.Context, selector string) error {
+	if a.opts.readOnly {
+		fmt.Fprintln(a.stdout, a.p.dim("--readonly applies to Claude logins only (Antigravity tracking is always read-only)"))
+	}
+	noBrowser := a.opts.noOpen || a.opts.manual
+	stdin := a.stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	stdout := a.stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := a.stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	saved, err := a.cfg.LoginAgyProfile(ctx, core.AgyLoginOptions{
+		Label:     a.opts.label,
+		Selector:  selector,
+		NoBrowser: noBrowser,
+		Stdin:     stdin,
+		Stdout:    stdout,
+		Stderr:    stderr,
+	})
+	if err != nil {
+		return err
+	}
+	a.reportSaved(saved)
+	fmt.Fprintln(a.stdout, a.p.dim("   isolated agy profile saved under "+a.cfg.Dir+"/agy-profiles — your primary ~/.gemini login is untouched"))
+	return nil
+}
+
 func (a *app) list(ctx context.Context) error {
 	idx, err := a.cfg.LoadIndex()
 	if err != nil {
@@ -550,11 +586,18 @@ func (a *app) list(ctx context.Context) error {
 		}
 		var state string
 		if r.Provider.IsPassive() {
-			parts := []string{"passive", "read-only"}
+			parts := []string{"read-only"}
+			if r.AgyProfile == "" {
+				parts = append([]string{"passive"}, parts...)
+			}
 			if t := core.TierLabel(r); t != "" {
 				parts = append(parts, t)
 			}
-			parts = append(parts, "via agy statusLine")
+			if r.AgyProfile != "" {
+				parts = append(parts, "via agy profile")
+			} else {
+				parts = append(parts, "via agy statusLine")
+			}
 			state = a.p.dim(strings.Join(parts, " · "))
 		} else if r.Missing {
 			state = a.p.red("token missing")
@@ -809,14 +852,15 @@ func (a *app) help() {
   Reset checks run during desktop, watch, or status polling. --request-id UUID retries the same reset.
 
 %s
-  Antigravity is tracked passively via agy's official statusLine hook (no OAuth tokens stored or switched):
+  Antigravity is tracked via agy's official statusLine hook or isolated CLI profiles (no OAuth tokens stored or switched by aiu):
   aiu add --agy                                       enable the statusLine hook in ~/.gemini/antigravity-cli/settings.json
+  aiu login --agy [--label NAME] [--no-open]          sign in to an additional Antigravity account in an isolated agy profile
   aiu hook agy                                        statusLine stdin collector (invoked automatically by agy)
   aiu --agy | aiu remove agy:NAME                     filter or remove a tracked Antigravity account
 
 %s
   index    %s
   tokens   %s
-  env      AIU_STORE=file  AIU_CONFIG_DIR  CLAUDE_CONFIG_DIR  CODEX_HOME  AIU_AGY_SETTINGS  NO_COLOR
+  env      AIU_STORE=file  AIU_CONFIG_DIR  CLAUDE_CONFIG_DIR  CODEX_HOME  AIU_AGY_SETTINGS  AIU_AGY_BIN  NO_COLOR
 `, b("aiu"), b("usage"), core.MinFetchSpacing.Minutes(), b("codex"), b("antigravity"), b("storage"), a.cfg.IndexPath(), a.cfg.StorageDescription())
 }
