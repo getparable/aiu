@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -19,14 +18,6 @@ const (
 	agyHookSubcmd    = "hook agy"
 	agyHookLockWait  = 100 * time.Millisecond
 	agyWriteInterval = 15 * time.Second
-	maxAgyScriptSize = 1 << 20
-)
-
-var (
-	agyAiuIdentRe       = regexp.MustCompile(`(?i)(^|[^a-z0-9])aiu([^a-z0-9]|$)`)
-	agySubprocessCallRe = regexp.MustCompile(`(?i)["'](?:[^"'\n]*[/\\])?aiu(?:\.exe)?["']\s*,\s*(?:\[\s*)?["']hook["']\s*,\s*(?:["']--provider(?:=(?:agy|antigravity)|["']\s*,\s*["'](?:agy|antigravity))|["'](?:--)?(?:agy|antigravity))["']`)
-	agyForLoopRe        = regexp.MustCompile(`^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$`)
-	agyVarAssignRe      = regexp.MustCompile(`^\s*(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?\$?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$`)
 )
 
 // AgyStatusLinePayload is the documented JSON payload Antigravity CLI pipes to a
@@ -36,6 +27,8 @@ type AgyStatusLinePayload struct {
 	Email    string                    `json:"email"`
 	PlanTier string                    `json:"plan_tier,omitempty"`
 	Quota    map[string]AgyQuotaBucket `json:"quota,omitempty"`
+	// Probe is set only by AIU's own setup probe (see agy_probe.go).
+	Probe string `json:"aiu_probe,omitempty"`
 }
 
 // AgyQuotaBucket is one entry in Antigravity CLI's statusLine quota map.
@@ -60,6 +53,7 @@ type AgyHookStatus struct {
 	Configured        bool   `json:"configured"`
 	AlreadyConfigured bool   `json:"alreadyConfigured,omitempty"`
 	CustomExisting    bool   `json:"customExisting,omitempty"`
+	Disabled          bool   `json:"disabled,omitempty"` // statusLine has "enabled": false
 	SettingsPath      string `json:"settingsPath"`
 	Command           string `json:"command"`
 	ExistingCommand   string `json:"existingCommand,omitempty"`
@@ -81,6 +75,10 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 	var payload AgyStatusLinePayload
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return nil, fmt.Errorf("invalid Antigravity statusLine JSON: %w", err)
+	}
+	if payload.Probe != "" {
+		// A setup probe, not a reading: acknowledge it and ingest nothing.
+		return nil, c.ackAgyProbe(payload.Probe)
 	}
 	email := strings.TrimSpace(payload.Email)
 	if email == "" {
@@ -252,10 +250,18 @@ func (c *Config) clearIgnoredAgy() error {
 		if err != nil {
 			return err
 		}
-		if len(idx.IgnoredAgy) == 0 {
+		changed := false
+		if len(idx.IgnoredAgy) > 0 {
+			idx.IgnoredAgy = nil
+			changed = true
+		}
+		if idx.AgyForwarder != nil && idx.AgyForwarder.SettingsPath == c.AgySettingsFile {
+			idx.AgyForwarder = nil
+			changed = true
+		}
+		if !changed {
 			return nil
 		}
-		idx.IgnoredAgy = nil
 		return c.saveIndex(idx)
 	})
 }
@@ -463,652 +469,6 @@ func splitSimpleCommand(s string) ([]string, bool) {
 	return args, true
 }
 
-type shellToken struct {
-	value         string
-	quoted        bool
-	varExpandable bool
-}
-
-// customCommandInvokesAiuHook reports whether a non-standalone custom statusLine
-// command already forwards stdin to `aiu hook agy`, either inline (e.g. a shell
-// pipeline or wrapper) or inside the local script file it invokes.
-func customCommandInvokesAiuHook(cmd string) bool {
-	if shellTextInvokesAiuHook(cmd, false, 0) {
-		return true
-	}
-	scriptPath := resolveStatusLineScriptPath(cmd)
-	if scriptPath == "" {
-		return false
-	}
-	info, err := os.Stat(scriptPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxAgyScriptSize {
-		return false
-	}
-	data, err := os.ReadFile(scriptPath)
-	if err != nil {
-		return false
-	}
-	sampleLen := min(len(data), 8192)
-	if bytes.IndexByte(data[:sampleLen], 0) >= 0 {
-		return false
-	}
-	return shellTextInvokesAiuHook(string(data), true, 0)
-}
-
-func shellTextInvokesAiuHook(text string, allowSubprocessArrays bool, depth int) bool {
-	if depth >= 3 {
-		return false
-	}
-	aiuVars := map[string]bool{}
-	var pending strings.Builder
-	var cleanedDoc strings.Builder
-	for _, rawLine := range strings.Split(text, "\n") {
-		cleaned := stripScriptComment(strings.TrimSuffix(rawLine, "\r"))
-		if strings.TrimSpace(cleaned) == "" {
-			continue
-		}
-		if allowSubprocessArrays {
-			if cleanedDoc.Len() > 0 {
-				cleanedDoc.WriteByte('\n')
-			}
-			cleanedDoc.WriteString(cleaned)
-		}
-		if pending.Len() > 0 {
-			pending.WriteByte(' ')
-		}
-		trimmedRight := strings.TrimRight(cleaned, " \t")
-		if hasTrailingLineContinuation(trimmedRight) {
-			pending.WriteString(trimmedRight[:len(trimmedRight)-1])
-			continue
-		}
-		pending.WriteString(cleaned)
-		stmt := pending.String()
-		pending.Reset()
-		if statementInvokesAiuHook(stmt, aiuVars, depth) {
-			return true
-		}
-	}
-	if pending.Len() > 0 {
-		if statementInvokesAiuHook(pending.String(), aiuVars, depth) {
-			return true
-		}
-	}
-	if allowSubprocessArrays && cleanedDoc.Len() > 0 && agySubprocessCallRe.MatchString(cleanedDoc.String()) {
-		return true
-	}
-	return false
-}
-
-func statementInvokesAiuHook(stmt string, aiuVars map[string]bool, depth int) bool {
-	if m := agyForLoopRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
-		aiuVars[m[1]] = true
-	}
-	if m := agyVarAssignRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
-		aiuVars[m[1]] = true
-	}
-	for _, tokens := range extractShellCommands(stmt) {
-		if code, isInline := extractInlineShellCode(tokens); isInline {
-			if shellTextInvokesAiuHook(code, false, depth+1) {
-				return true
-			}
-			continue
-		}
-		if commandTokensInvokeAiuHook(tokens, aiuVars) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasTrailingLineContinuation(s string) bool {
-	n := 0
-	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
-		n++
-	}
-	return n%2 == 1
-}
-
-func stripScriptComment(line string) string {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "::") {
-		return ""
-	}
-	if len(trimmed) >= 3 && strings.EqualFold(trimmed[:3], "rem") && (len(trimmed) == 3 || trimmed[3] == ' ' || trimmed[3] == '\t') {
-		return ""
-	}
-	var quote rune
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if quote != 0 {
-			if c == '\\' && quote == '"' {
-				escaped = true
-			} else if rune(c) == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\\':
-			escaped = true
-		case '\'', '"':
-			quote = rune(c)
-		case '#':
-			if i == 0 {
-				return ""
-			}
-			switch line[i-1] {
-			case ' ', '\t', ';', '|', '&', '(', ')':
-				return line[:i]
-			}
-		}
-	}
-	return line
-}
-
-func extractShellCommands(s string) [][]shellToken {
-	var cmds [][]shellToken
-	var curCmd []shellToken
-	var cur strings.Builder
-	inTok := false
-	quoted := false
-	varExpandable := false
-
-	flushToken := func() {
-		if inTok {
-			curCmd = append(curCmd, shellToken{
-				value:         cur.String(),
-				quoted:        quoted,
-				varExpandable: varExpandable,
-			})
-			cur.Reset()
-			inTok = false
-			quoted = false
-			varExpandable = false
-		}
-	}
-	flushCmd := func() {
-		flushToken()
-		if len(curCmd) > 0 {
-			cmds = append(cmds, curCmd)
-			curCmd = nil
-		}
-	}
-
-	var quote rune
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote == '\'' {
-			if c == '\'' {
-				quote = 0
-			} else {
-				cur.WriteByte(c)
-			}
-			continue
-		}
-		if quote == '"' {
-			switch {
-			case c == '\\' && i+1 < len(s):
-				next := s[i+1]
-				if next == '"' || next == '$' || next == '`' || next == '\\' {
-					i++
-					cur.WriteByte(next)
-				} else {
-					cur.WriteByte(c)
-				}
-			case c == '"':
-				quote = 0
-			case c == '$' && i+1 < len(s) && s[i+1] == '(':
-				inner, end := scanBalancedParens(s, i+1)
-				cmds = append(cmds, extractShellCommands(inner)...)
-				i = end
-			case c == '`':
-				inner, end := scanBacktickSub(s, i)
-				cmds = append(cmds, extractShellCommands(inner)...)
-				i = end
-			case c == '$':
-				varExpandable = true
-				cur.WriteByte(c)
-			default:
-				cur.WriteByte(c)
-			}
-			continue
-		}
-
-		// Unquoted context
-		switch {
-		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
-			flushToken()
-		case c == '\\' && i+1 < len(s):
-			inTok = true
-			next := s[i+1]
-			if strings.IndexByte(" \t;|&()<>$'\"`#\\", next) >= 0 {
-				i++
-				cur.WriteByte(next)
-			} else {
-				cur.WriteByte(c)
-			}
-		case c == '\'' || c == '"':
-			inTok = true
-			quoted = true
-			quote = rune(c)
-		case (c == '>' || c == '<') && i+1 < len(s) && s[i+1] == '(':
-			flushToken()
-			inner, end := scanBalancedParens(s, i+1)
-			cmds = append(cmds, extractShellCommands(inner)...)
-			i = end
-		case c == '$' && i+1 < len(s) && s[i+1] == '(':
-			inTok = true
-			inner, end := scanBalancedParens(s, i+1)
-			cmds = append(cmds, extractShellCommands(inner)...)
-			i = end
-		case c == '`':
-			inTok = true
-			inner, end := scanBacktickSub(s, i)
-			cmds = append(cmds, extractShellCommands(inner)...)
-			i = end
-		case c == ';' || c == '(' || c == ')':
-			flushCmd()
-		case c == '|':
-			if i+1 < len(s) && (s[i+1] == '|' || s[i+1] == '&') {
-				i++
-			}
-			flushCmd()
-		case c == '&':
-			curStr := cur.String()
-			if strings.HasSuffix(curStr, ">") || strings.HasSuffix(curStr, "<") {
-				inTok = true
-				cur.WriteByte(c)
-			} else if curStr == "" && i+1 < len(s) && s[i+1] == '>' {
-				inTok = true
-				cur.WriteByte(c)
-			} else {
-				if i+1 < len(s) && s[i+1] == '&' {
-					i++
-				}
-				flushCmd()
-			}
-		case c == '$':
-			inTok = true
-			varExpandable = true
-			cur.WriteByte(c)
-		default:
-			inTok = true
-			cur.WriteByte(c)
-		}
-	}
-	flushCmd()
-	return cmds
-}
-
-func scanBalancedParens(s string, openIdx int) (string, int) {
-	depth := 0
-	var quote rune
-	for i := openIdx; i < len(s); i++ {
-		c := s[i]
-		if quote == '\'' {
-			if c == '\'' {
-				quote = 0
-			}
-			continue
-		}
-		if quote == '"' {
-			if c == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if c == '"' {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\\':
-			if i+1 < len(s) {
-				i++
-			}
-		case '\'', '"':
-			quote = rune(c)
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return s[openIdx+1 : i], i
-			}
-		}
-	}
-	return s[openIdx+1:], len(s) - 1
-}
-
-func scanBacktickSub(s string, openIdx int) (string, int) {
-	for i := openIdx + 1; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			continue
-		}
-		if s[i] == '`' {
-			return s[openIdx+1 : i], i
-		}
-	}
-	return s[openIdx+1:], len(s) - 1
-}
-
-func skipLeadingCommandWrappers(tokens []shellToken) int {
-	i := 0
-	for i < len(tokens) {
-		tok := tokens[i]
-		if !tok.quoted && isRedirectionOperatorToken(tok.value) {
-			i += 2
-			continue
-		}
-		if !tok.quoted && hasRedirectionPrefix(tok.value) {
-			i++
-			continue
-		}
-		if !tok.quoted && isEnvAssignment(tok.value) {
-			i++
-			continue
-		}
-		base := commandBaseName(tok.value)
-		switch {
-		case base == "env":
-			i++
-			for i < len(tokens) && (strings.HasPrefix(tokens[i].value, "-") || (!tokens[i].quoted && isEnvAssignment(tokens[i].value))) {
-				i++
-			}
-			continue
-		case !tok.quoted && (base == "if" || base == "elif" || base == "then" || base == "else" ||
-			base == "while" || base == "until" || base == "do" || base == "{" || base == "!"):
-			i++
-			continue
-		case !tok.quoted && (base == "command" || base == "exec" || base == "nohup" || base == "nice" || base == "time"):
-			i++
-			for i < len(tokens) && strings.HasPrefix(tokens[i].value, "-") {
-				i++
-			}
-			continue
-		case !tok.quoted && tok.value == "&":
-			i++
-			continue
-		}
-		break
-	}
-	return i
-}
-
-func extractInlineShellCode(tokens []shellToken) (string, bool) {
-	i := skipLeadingCommandWrappers(tokens)
-	if i >= len(tokens) {
-		return "", false
-	}
-	interp := commandBaseName(tokens[i].value)
-	switch interp {
-	case "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd":
-	default:
-		return "", false
-	}
-	i++
-	for i < len(tokens) {
-		arg := tokens[i].value
-		if arg == "--" {
-			return "", false
-		}
-		if isInlineCodeFlag(interp, arg) {
-			if i+1 < len(tokens) {
-				return tokens[i+1].value, true
-			}
-			return "", false
-		}
-		if strings.HasPrefix(arg, "-") || (interp == "cmd" && strings.HasPrefix(arg, "/")) {
-			i++
-			continue
-		}
-		return "", false
-	}
-	return "", false
-}
-
-func commandTokensInvokeAiuHook(tokens []shellToken, aiuVars map[string]bool) bool {
-	i := skipLeadingCommandWrappers(tokens)
-	if i >= len(tokens) {
-		return false
-	}
-	cmdTok := tokens[i]
-	isAiu := commandBaseName(cmdTok.value) == "aiu"
-	if !isAiu && cmdTok.varExpandable {
-		if varName := extractShellVarName(cmdTok.value); varName != "" && aiuVars[varName] {
-			isAiu = true
-		}
-	}
-	if !isAiu {
-		return false
-	}
-	args := filterRedirectionTokens(tokens[i+1:])
-	return isAgyHookInvocationArgs(args)
-}
-
-func extractShellVarName(s string) string {
-	if !strings.HasPrefix(s, "$") {
-		return ""
-	}
-	rest := s[1:]
-	if strings.HasPrefix(rest, "{") && strings.HasSuffix(rest, "}") {
-		rest = rest[1 : len(rest)-1]
-	}
-	if rest == "" {
-		return ""
-	}
-	for i := 0; i < len(rest); i++ {
-		c := rest[i]
-		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
-		if !isValid {
-			return ""
-		}
-	}
-	return rest
-}
-
-func isRedirectionOperatorToken(s string) bool {
-	switch s {
-	case ">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", "1>", "1>>", "2>", "2>>", "&>", "&>>":
-		return true
-	default:
-		return false
-	}
-}
-
-func hasRedirectionPrefix(s string) bool {
-	if strings.HasPrefix(s, ">") || strings.HasPrefix(s, "<") || strings.HasPrefix(s, "&>") {
-		return true
-	}
-	if len(s) >= 2 && s[0] >= '0' && s[0] <= '9' && (s[1] == '>' || s[1] == '<') {
-		return true
-	}
-	return false
-}
-
-func filterRedirectionTokens(tokens []shellToken) []string {
-	var out []string
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if !tok.quoted && isRedirectionOperatorToken(tok.value) {
-			i++
-			continue
-		}
-		if !tok.quoted && hasRedirectionPrefix(tok.value) {
-			continue
-		}
-		out = append(out, tok.value)
-	}
-	return out
-}
-
-func isAgyHookInvocationArgs(args []string) bool {
-	if len(args) < 2 || !strings.EqualFold(args[0], "hook") {
-		return false
-	}
-	hasAgy := false
-	for i := 1; i < len(args); i++ {
-		arg := strings.ToLower(args[i])
-		switch {
-		case arg == "agy" || arg == "antigravity" || arg == "--agy" || arg == "--antigravity":
-			hasAgy = true
-		case arg == "--provider=agy" || arg == "--provider=antigravity":
-			hasAgy = true
-		case arg == "--provider":
-			if i+1 >= len(args) {
-				return false
-			}
-			val := strings.ToLower(args[i+1])
-			if val != "agy" && val != "antigravity" {
-				return false
-			}
-			hasAgy = true
-			i++
-		case strings.HasPrefix(arg, "--provider="):
-			return false
-		case arg == "--label" || arg == "-l":
-			if i+1 >= len(args) {
-				return false
-			}
-			i++
-		case strings.HasPrefix(arg, "--label="):
-		default:
-			return false
-		}
-	}
-	return hasAgy
-}
-
-func resolveStatusLineScriptPath(cmd string) string {
-	args, ok := splitSimpleCommand(strings.TrimSpace(cmd))
-	if !ok || len(args) == 0 {
-		return ""
-	}
-	i := 0
-	for i < len(args) && isEnvAssignment(args[i]) {
-		i++
-	}
-	if i < len(args) && commandBaseName(args[i]) == "env" {
-		i++
-		for i < len(args) && (strings.HasPrefix(args[i], "-") || isEnvAssignment(args[i])) {
-			i++
-		}
-	}
-	if i >= len(args) {
-		return ""
-	}
-	if interp := commandBaseName(args[i]); isScriptInterpreter(interp) {
-		i++
-		for i < len(args) {
-			arg := args[i]
-			if arg == "--" {
-				i++
-				break
-			}
-			if isInlineCodeFlag(interp, arg) {
-				return ""
-			}
-			if strings.HasPrefix(arg, "-") || (interp == "cmd" && strings.HasPrefix(arg, "/")) {
-				i++
-				continue
-			}
-			break
-		}
-	}
-	if i >= len(args) {
-		return ""
-	}
-	return expandHomePath(args[i])
-}
-
-func commandBaseName(arg string) string {
-	base := strings.ToLower(filepath.Base(strings.ReplaceAll(arg, `\`, "/")))
-	return strings.TrimSuffix(base, ".exe")
-}
-
-func isEnvAssignment(arg string) bool {
-	eq := strings.IndexByte(arg, '=')
-	if eq <= 0 {
-		return false
-	}
-	for i := 0; i < eq; i++ {
-		c := arg[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			return false
-		}
-	}
-	return true
-}
-
-func isScriptInterpreter(name string) bool {
-	switch name {
-	case "sh", "bash", "zsh", "dash", "ksh", "fish",
-		"python", "python3", "node", "ruby", "perl",
-		"pwsh", "powershell", "cmd":
-		return true
-	default:
-		return false
-	}
-}
-
-func isInlineCodeFlag(interp, arg string) bool {
-	lower := strings.ToLower(arg)
-	switch interp {
-	case "sh", "bash", "zsh", "dash", "ksh", "fish":
-		if lower == "-c" {
-			return true
-		}
-		if len(lower) > 2 && strings.HasPrefix(lower, "-") && !strings.HasPrefix(lower, "--") {
-			hasC := false
-			for _, c := range lower[1:] {
-				if c < 'a' || c > 'z' {
-					return false
-				}
-				if c == 'c' {
-					hasC = true
-				}
-			}
-			return hasC
-		}
-		return false
-	case "python", "python3":
-		return lower == "-c"
-	case "pwsh", "powershell":
-		return lower == "-c" || lower == "-command" || lower == "-encodedcommand" || lower == "-enc"
-	case "cmd":
-		return lower == "/c" || lower == "/k"
-	case "node", "ruby", "perl":
-		return lower == "-e" || lower == "-p" || lower == "--eval"
-	default:
-		return false
-	}
-}
-
-func expandHomePath(p string) string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return p
-	}
-	switch {
-	case p == "~":
-		return home
-	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
-		return filepath.Join(home, p[2:])
-	case strings.HasPrefix(p, "$HOME/"):
-		return filepath.Join(home, p[len("$HOME/"):])
-	case strings.HasPrefix(p, "${HOME}/"):
-		return filepath.Join(home, p[len("${HOME}/"):])
-	default:
-		return p
-	}
-}
-
 // AgyHookConfigured inspects Antigravity CLI's settings.json without modifying it.
 func (c *Config) AgyHookConfigured() *AgyHookStatus {
 	st := &AgyHookStatus{SettingsPath: c.AgySettingsFile}
@@ -1128,29 +488,35 @@ func (c *Config) AgyHookConfigured() *AgyHookStatus {
 		return st
 	}
 	st.ExistingCommand = cmd
-	enabled := true
-	if b, ok := sl["enabled"].(bool); ok {
-		enabled = b
-	}
+	enabled := agyStatusLineEnabled(sl)
+	st.Disabled = !enabled
 	if isAiuAgyHookCommand(cmd) {
 		st.Configured = enabled
 		st.Command = cmd
-	} else {
-		st.CustomExisting = true
-		if customCommandInvokesAiuHook(cmd) {
-			st.Configured = enabled
-			st.Command = cmd
-		}
+		return st
+	}
+	// A custom command counts only when `aiu add --agy` proved this exact
+	// command string forwards to `aiu hook agy`. Nothing is run or parsed here.
+	st.CustomExisting = true
+	if enabled && c.agyForwardingProven(cmd) {
+		st.Configured = true
+		st.Command = cmd
 	}
 	return st
+}
+
+func agyStatusLineEnabled(sl map[string]any) bool {
+	if b, ok := sl["enabled"].(bool); ok {
+		return b
+	}
+	return true
 }
 
 // SetupAgyStatusLine configures Antigravity CLI's official statusLine hook in
 // ~/.gemini/antigravity-cli/settings.json with stack_with_default=true so the
 // built-in status line stays intact. If the user already has a custom non-AIU
-// statusLine command, it is left untouched and CustomExisting is reported; when
-// that custom command or script already forwards to `aiu hook agy`, Configured
-// and AlreadyConfigured are also reported and ignored accounts are cleared.
+// statusLine command, it is left untouched and CustomExisting is reported; it
+// is also reported Configured when a probe proves it forwards to `aiu hook agy`.
 func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	if c.AgySettingsFile == "" {
 		return nil, errors.New("Antigravity CLI settings path is not configured")
@@ -1176,32 +542,9 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 	}
 	if sl != nil {
 		existing := strings.TrimSpace(str(sl["command"]))
-		enabled := true
-		if b, ok := sl["enabled"].(bool); ok {
-			enabled = b
-		}
+		enabled := agyStatusLineEnabled(sl)
 		if existing != "" && !isAiuAgyHookCommand(existing) {
-			if enabled && customCommandInvokesAiuHook(existing) {
-				// Re-running `aiu add --agy` explicitly opts back in for previously removed accounts.
-				if err := c.clearIgnoredAgy(); err != nil {
-					return nil, err
-				}
-				return &AgyHookStatus{
-					Configured:        true,
-					AlreadyConfigured: true,
-					CustomExisting:    true,
-					SettingsPath:      c.AgySettingsFile,
-					Command:           existing,
-					ExistingCommand:   existing,
-				}, nil
-			}
-			return &AgyHookStatus{
-				Configured:      false,
-				CustomExisting:  true,
-				SettingsPath:    c.AgySettingsFile,
-				Command:         hookCmd,
-				ExistingCommand: existing,
-			}, nil
+			return c.adoptCustomAgyStatusLine(existing, hookCmd, enabled)
 		}
 		stacked, _ := sl["stack_with_default"].(bool)
 		if existing == hookCmd && enabled && stacked {
@@ -1247,6 +590,33 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 		SettingsPath: c.AgySettingsFile,
 		Command:      hookCmd,
 	}, nil
+}
+
+// adoptCustomAgyStatusLine never modifies settings.json. An enabled custom
+// command is run once with a probe payload; if `aiu hook agy` acknowledges it,
+// the command is attested and reported as configured. A disabled command is
+// not run, because Antigravity would not run it either.
+func (c *Config) adoptCustomAgyStatusLine(existing, hookCmd string, enabled bool) (*AgyHookStatus, error) {
+	st := &AgyHookStatus{
+		CustomExisting:  true,
+		Disabled:        !enabled,
+		SettingsPath:    c.AgySettingsFile,
+		Command:         hookCmd,
+		ExistingCommand: existing,
+	}
+	if !enabled {
+		return st, nil
+	}
+	proven := c.probeAgyForwarding(existing)
+	if err := c.recordAgyForwarding(existing, proven); err != nil {
+		return nil, err
+	}
+	if proven {
+		st.Configured = true
+		st.AlreadyConfigured = true
+		st.Command = existing
+	}
+	return st, nil
 }
 
 // agyHasRolledOver reports whether any quota bucket in raw had a reset_time in the past.

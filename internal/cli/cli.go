@@ -412,20 +412,25 @@ func (a *app) addAgy() error {
 	if err != nil {
 		return err
 	}
-	if st.CustomExisting && !st.Configured {
+	if st.CustomExisting && st.Configured {
+		fmt.Fprintf(a.stdout, "%s %s custom statusLine command in %s already forwards to `aiu hook agy` — left untouched\n",
+			a.p.green("✔"), a.p.tag(core.Antigravity), a.p.dim(st.SettingsPath))
+		fmt.Fprintln(a.stdout, a.p.dim("   command: "+st.ExistingCommand))
+		fmt.Fprintln(a.stdout, a.p.dim("   no credentials stored — usage appears automatically the next time `agy` runs"))
+		return nil
+	}
+	if st.CustomExisting && st.Disabled {
+		return fmt.Errorf("Antigravity CLI's custom statusLine command (%s) is disabled (\"enabled\": false) — left untouched; enable it in %s, then re-run `aiu add --agy`", st.ExistingCommand, st.SettingsPath)
+	}
+	if st.CustomExisting {
 		fmt.Fprintf(a.stdout, "%s %s already has a custom statusLine command (%s) — left untouched\n",
 			a.p.yellow("!"), st.SettingsPath, st.ExistingCommand)
 		fmt.Fprintln(a.stdout, a.p.dim("   to keep your renderer and feed Antigravity usage into aiu, wrap both with:"))
 		for _, line := range strings.Split(core.AgyHookSnippet(bin, st.ExistingCommand), "\n") {
 			fmt.Fprintln(a.stdout, "   "+a.p.cyan(line))
 		}
+		fmt.Fprintln(a.stdout, a.p.dim("   aiu ran it once with a test payload and `aiu hook agy` did not acknowledge it"))
 		return fmt.Errorf("Antigravity CLI already has a custom statusLine command (%s) — left untouched; forward stdin to both `aiu hook agy` and your renderer", st.ExistingCommand)
-	}
-	if st.CustomExisting && st.Configured {
-		fmt.Fprintf(a.stdout, "%s %s custom statusLine command (%s) already forwards to `aiu hook agy` — left untouched\n",
-			a.p.green("✔"), a.p.tag(core.Antigravity), a.p.dim(st.ExistingCommand))
-		fmt.Fprintln(a.stdout, a.p.dim("   no credentials stored — usage appears automatically while `agy` runs"))
-		return nil
 	}
 	verb := "enabled"
 	if st.AlreadyConfigured {
@@ -711,6 +716,12 @@ func (a *app) sync(ctx context.Context) error {
 			fmt.Fprintf(a.stdout, "%s %s %s is tracked via agy statusLine\n", a.p.green("✔"), a.p.tag(core.Antigravity), email)
 		case st.Configured:
 			fmt.Fprintf(a.stdout, "%s %s statusLine hook is enabled; waiting for next `agy` session\n", a.p.green("✔"), a.p.tag(core.Antigravity))
+		case st.CustomExisting && st.Disabled:
+			fmt.Fprintf(a.stdout, "%s %s custom statusLine command in %s is disabled (\"enabled\": false)\n", a.p.yellow("!"), a.p.tag(core.Antigravity), st.SettingsPath)
+		case st.Disabled:
+			fmt.Fprintf(a.stdout, "%s %s statusLine hook in %s is disabled (\"enabled\": false)\n", a.p.yellow("!"), a.p.tag(core.Antigravity), st.SettingsPath)
+		case st.CustomExisting:
+			fmt.Fprintf(a.stdout, "%s %s custom statusLine command in %s is not verified to forward to `aiu hook agy` — run `aiu add --agy` to check it\n", a.p.yellow("!"), a.p.tag(core.Antigravity), st.SettingsPath)
 		case email != "":
 			fmt.Fprintf(a.stdout, "%s %s last saw %s (statusLine hook not detected in %s)\n", a.p.yellow("!"), a.p.tag(core.Antigravity), email, st.SettingsPath)
 		default:

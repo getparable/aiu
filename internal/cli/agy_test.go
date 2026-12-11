@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -81,12 +82,6 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 		t.Fatalf("unexpected windows: %+v", row.Windows)
 	}
 
-	runFrontendOpen := func(o *options, c *core.Config, out *bytes.Buffer) int {
-		in, parent := io.Pipe()
-		defer func() { _ = in.Close(); _ = parent.Close() }()
-		return runFrontend(o, c, in, out)
-	}
-
 	// 4. `aiu frontend add --provider agy --contract-version 1` succeeds cleanly.
 	stdout.Reset()
 	opts, err = parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
@@ -102,6 +97,8 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 	}
 
 	// 5. Custom statusLine conflict returns an error so Mac app surfaces the conflict.
+	// Setup probes custom commands by running them; keep that off the real HOME.
+	agyCLIProbeSandbox(t, false)
 	customCfg := &core.Config{
 		Dir:             filepath.Join(dir, "aiu-custom"),
 		AgySettingsFile: filepath.Join(dir, "custom-settings.json"),
@@ -118,43 +115,6 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 	if err := a.add(context.Background()); err == nil || !strings.Contains(err.Error(), "custom statusLine") {
 		t.Fatalf("expected custom statusLine conflict error, got %v", err)
 	}
-
-	// 6. Custom statusLine script that already forwards to `aiu hook agy` succeeds cleanly without touching settings.json.
-	forwardingScript := filepath.Join(dir, "statusline.sh")
-	if err := writeTestFile(forwardingScript, "#!/usr/bin/env bash\ninput=$(cat)\nprintf '%s' \"$input\" | aiu hook agy >/dev/null 2>&1 &\necho ok\n"); err != nil {
-		t.Fatal(err)
-	}
-	forwardingSettings := `{"statusLine":{"type":"command","command":` + mustJSONQuote(t, forwardingScript) + `}}`
-	if err := writeTestFile(customCfg.AgySettingsFile, forwardingSettings); err != nil {
-		t.Fatal(err)
-	}
-	stdout.Reset()
-	opts, _ = parse([]string{"add", "--agy"})
-	a = &app{cfg: customCfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
-	if err := a.add(context.Background()); err != nil {
-		t.Fatalf("add --agy with forwarding script failed: %v", err)
-	}
-	if !strings.Contains(stdout.String(), "already forwards") {
-		t.Fatalf("unexpected add --agy output for forwarding script: %q", stdout.String())
-	}
-
-	stdout.Reset()
-	opts, _ = parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
-	if code := runFrontendOpen(opts, customCfg, &stdout); code != 0 {
-		t.Fatalf("frontend add --provider agy with forwarding script exited %d: %s", code, stdout.String())
-	}
-	if !strings.Contains(stdout.String(), `"ok":true`) {
-		t.Fatalf("expected ok result from frontend add with forwarding script, got: %s", stdout.String())
-	}
-}
-
-func mustJSONQuote(t *testing.T, s string) string {
-	t.Helper()
-	b, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
 
 func TestAgyCLILoginProfileAndList(t *testing.T) {
@@ -247,4 +207,191 @@ func TestResolveAiuHookBinaryPrefersUpgradeStablePath(t *testing.T) {
 
 func writeTestFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// runFrontendOpen runs a frontend command with stdin held open, as AIU.app
+// does, so EOF never cancels the command mid-flight.
+func runFrontendOpen(opts *options, cfg *core.Config, out io.Writer) int {
+	in, parent := io.Pipe()
+	defer parent.Close()
+	return runFrontend(opts, cfg, in, out)
+}
+
+// agyCLIProbeSandbox points HOME and PATH at a temp dir; with withAiu, `aiu`
+// on that PATH re-executes this test binary as the real CLI. Returns HOME.
+func agyCLIProbeSandbox(t *testing.T, withAiu bool) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if runtime.GOOS == "windows" {
+		if withAiu {
+			t.Skip("probe fixtures are POSIX shell scripts")
+		}
+		return home
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+	if withAiu {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCLIExecutable(t, filepath.Join(bin, "aiu"), "#!/bin/sh\nAIU_CLI_FAKE_AIU=1 exec '"+exe+"' \"$@\"\n")
+	}
+	return home
+}
+
+func writeCLIExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The forwarding statusline script from the bug report, verbatim.
+const agyCLIForwardingScript = `#!/usr/bin/env bash
+input=$(cat)
+for _aiu in "$HOME/.local/bin/aiu" "$(command -v aiu 2>/dev/null)"; do
+  if [ -n "$_aiu" ] && [ -x "$_aiu" ]; then
+    (printf '%s' "$input" | "$_aiu" hook agy >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
+    break
+  fi
+done
+echo "custom statusline"
+`
+
+func TestAgyCLICustomStatusLineForwarder(t *testing.T) {
+	home := agyCLIProbeSandbox(t, true)
+	writeCLIExecutable(t, filepath.Join(home, ".gemini", "antigravity-cli", "statusline.sh"), agyCLIForwardingScript)
+	now := time.Now().UTC().Truncate(time.Second)
+	dir := t.TempDir()
+	newCfg := func(name, command string, enabled *bool) (*core.Config, string) {
+		cfg := &core.Config{
+			Dir:             filepath.Join(dir, name, "aiu"),
+			AgySettingsFile: filepath.Join(dir, name, "settings.json"),
+			Now:             func() time.Time { return now },
+			Warn:            func(string) {},
+			Info:            func(string) {},
+		}
+		sl := map[string]any{"type": "command", "command": command}
+		if enabled != nil {
+			sl["enabled"] = *enabled
+		}
+		raw, err := json.Marshal(map[string]any{"statusLine": sl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cfg.AgySettingsFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeTestFile(cfg.AgySettingsFile, string(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return cfg, string(raw)
+	}
+	unchanged := func(cfg *core.Config, want string) {
+		t.Helper()
+		got, err := os.ReadFile(cfg.AgySettingsFile)
+		if err != nil || string(got) != want {
+			t.Fatalf("settings.json was modified (%v):\n%s", err, got)
+		}
+	}
+	runCmd := func(cfg *core.Config, argv ...string) (string, error) {
+		t.Helper()
+		opts, err := parse(argv)
+		if err != nil {
+			t.Fatalf("parse %v: %v", argv, err)
+		}
+		var stdout, stderr bytes.Buffer
+		a := &app{cfg: cfg, opts: opts, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr}
+		if argv[0] == "add" {
+			err = a.add(context.Background())
+		} else {
+			err = a.sync(context.Background())
+		}
+		return stdout.String(), err
+	}
+	frontendAdd := func(cfg *core.Config) (int, string) {
+		t.Helper()
+		opts, err := parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		code := runFrontendOpen(opts, cfg, &out)
+		return code, out.String()
+	}
+
+	// Before verification, sync reports the custom command is not yet verified.
+	cfg, settings := newCfg("forwarder", "~/.gemini/antigravity-cli/statusline.sh", nil)
+	out, err := runCmd(cfg, "sync", "--agy")
+	if err != nil || !strings.Contains(out, "not verified") {
+		t.Fatalf("sync --agy before verification: %v\n%s", err, out)
+	}
+
+	// A script that forwards to `aiu hook agy` is accepted everywhere, untouched.
+	out, err = runCmd(cfg, "add", "--agy")
+	if err != nil || !strings.Contains(out, "already forwards") {
+		t.Fatalf("add --agy with forwarding script: %v\n%s", err, out)
+	}
+	unchanged(cfg, settings)
+	if code, out := frontendAdd(cfg); code != 0 || !strings.Contains(out, `"ok":true`) {
+		t.Fatalf("frontend add with forwarding script exited %d: %s", code, out)
+	}
+	unchanged(cfg, settings)
+	out, err = runCmd(cfg, "sync", "--agy")
+	if err != nil || !strings.Contains(out, "statusLine hook is enabled") {
+		t.Fatalf("sync --agy with forwarding script: %v\n%s", err, out)
+	}
+	if _, err := cfg.IngestAgyStatusLine([]byte(`{"email":"user@gmail.com","plan_tier":"Pro"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCmd(cfg, "sync", "--agy")
+	if err != nil || !strings.Contains(out, "user@gmail.com is tracked via agy statusLine") {
+		t.Fatalf("sync --agy after a reading: %v\n%s", err, out)
+	}
+
+	// An inline pipeline that forwards is accepted the same way.
+	writeCLIExecutable(t, filepath.Join(home, ".gemini", "antigravity-cli", "custom.sh"), "#!/bin/sh\ncat >/dev/null\necho custom\n")
+	cfg, settings = newCfg("tee", "tee >(aiu hook agy) | ~/.gemini/antigravity-cli/custom.sh", nil)
+	if out, err := runCmd(cfg, "add", "--agy"); err != nil {
+		t.Fatalf("add --agy with forwarding pipeline: %v\n%s", err, out)
+	}
+	unchanged(cfg, settings)
+
+	// Text that merely mentions the hook still conflicts, with the wrapper snippet.
+	cfg, settings = newCfg("decoy", "echo 'aiu hook agy'", nil)
+	out, err = runCmd(cfg, "add", "--agy")
+	if err == nil || !strings.Contains(err.Error(), "custom statusLine") || !strings.Contains(out, "input=$(cat)") {
+		t.Fatalf("expected conflict with snippet, got %v\n%s", err, out)
+	}
+	if code, out := frontendAdd(cfg); code == 0 || !strings.Contains(out, "custom statusLine") {
+		t.Fatalf("frontend add with decoy should fail, exited %d: %s", code, out)
+	}
+	unchanged(cfg, settings)
+
+	// A disabled forwarder is reported, never enabled or run.
+	off := false
+	cfg, settings = newCfg("disabled", "~/.gemini/antigravity-cli/statusline.sh", &off)
+	if _, err := runCmd(cfg, "add", "--agy"); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled custom statusLine error, got %v", err)
+	}
+	if code, out := frontendAdd(cfg); code == 0 || !strings.Contains(out, "disabled") {
+		t.Fatalf("frontend add with disabled hook should fail, exited %d: %s", code, out)
+	}
+	out, err = runCmd(cfg, "sync", "--agy")
+	if err != nil || !strings.Contains(out, "disabled") {
+		t.Fatalf("sync --agy with disabled hook: %v\n%s", err, out)
+	}
+	unchanged(cfg, settings)
+	if cfg.AgyHookConfigured().Configured {
+		t.Fatal("disabled custom statusLine must report Configured=false")
+	}
 }

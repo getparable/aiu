@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +196,7 @@ func TestAgyPassiveGuardsAndLookup(t *testing.T) {
 }
 
 func TestSetupAgyStatusLine(t *testing.T) {
+	agyProbeSandbox(t, false)
 	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
 	c := newAgyTestConfig(t, now)
 
@@ -250,319 +253,19 @@ func TestSetupAgyStatusLine(t *testing.T) {
 		t.Fatalf("custom settings.json was modified:\n%s", string(after))
 	}
 
-	// Custom wrapper/pipeline that includes `aiu hook agy` must be preserved and recognized as configured.
+	// A wrapper/pipeline naming `aiu hook agy` is preserved, and is not
+	// reported configured when that hook cannot actually be reached.
 	wrapped := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"tee >(aiu hook agy) | ~/.gemini/antigravity-cli/custom.sh\"\n  }\n}\n"
 	if err := os.WriteFile(c.AgySettingsFile, []byte(wrapped), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st4, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-	if err != nil || !st4.CustomExisting || !st4.Configured || !st4.AlreadyConfigured {
-		t.Fatalf("expected wrapped command recognized as configured CustomExisting, got %+v, %v", st4, err)
-	}
-	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
-		t.Fatalf("expected AgyHookConfigured to recognize wrapped command, got %+v", cfgSt)
+	if err != nil || !st4.CustomExisting || st4.Configured {
+		t.Fatalf("expected wrapped command treated as CustomExisting, got %+v, %v", st4, err)
 	}
 	afterWrapped, _ := os.ReadFile(c.AgySettingsFile)
 	if string(afterWrapped) != wrapped {
 		t.Fatalf("wrapped custom statusLine was modified:\n%s", string(afterWrapped))
-	}
-}
-
-func TestSetupAgyStatusLineCustomForwardingScript(t *testing.T) {
-	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
-	c := newAgyTestConfig(t, now)
-
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("USERPROFILE", fakeHome)
-
-	scriptDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(c.AgySettingsFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Custom script that forwards stdin to `aiu hook agy` via a shell variable.
-	forwardingScript := filepath.Join(scriptDir, "statusline.sh")
-	scriptBody := `#!/usr/bin/env bash
-input=$(cat)
-for _aiu in "$HOME/.local/bin/aiu" "$(command -v aiu 2>/dev/null)"; do
-  if [ -n "$_aiu" ] && [ -x "$_aiu" ]; then
-    (printf '%s' "$input" | "$_aiu" hook agy >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
-    break
-  fi
-done
-echo "custom statusline"
-`
-	if err := os.WriteFile(forwardingScript, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	settingsJSON := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/statusline.sh\"\n  }\n}\n"
-	if err := os.WriteFile(c.AgySettingsFile, []byte(settingsJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Also verify re-opt-in clears IgnoredAgy for custom forwarding scripts.
-	if _, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.RemoveAccount("agy:user@gmail.com", Antigravity); err != nil {
-		t.Fatal(err)
-	}
-	if saved, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil || saved != nil {
-		t.Fatalf("expected removed account to stay ignored, got saved=%+v err=%v", saved, err)
-	}
-
-	st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-	if err != nil || !st.Configured || !st.AlreadyConfigured || !st.CustomExisting {
-		t.Fatalf("expected forwarding script recognized as configured CustomExisting, got %+v, %v", st, err)
-	}
-	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
-		t.Fatalf("expected AgyHookConfigured to recognize forwarding script, got %+v", cfgSt)
-	}
-	after, _ := os.ReadFile(c.AgySettingsFile)
-	if string(after) != settingsJSON {
-		t.Fatalf("settings.json was modified for forwarding script:\n%s", string(after))
-	}
-	if saved, err := c.IngestAgyStatusLine([]byte(`{"product":"antigravity","email":"user@gmail.com","plan_tier":"Ultra"}`), ""); err != nil || saved == nil {
-		t.Fatalf("expected forwarding script SetupAgyStatusLine to clear ignored list, got saved=%+v err=%v", saved, err)
-	}
-
-	// 2. Interpreter-invoked forwarding script (e.g. `bash -e ~/.gemini/antigravity-cli/statusline.sh`).
-	bashSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"/usr/bin/env bash -e ~/.gemini/antigravity-cli/statusline.sh\"\n  }\n}\n"
-	if err := os.WriteFile(c.AgySettingsFile, []byte(bashSettings), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if cfgSt := c.AgyHookConfigured(); !cfgSt.Configured || !cfgSt.CustomExisting {
-		t.Fatalf("expected interpreter-invoked forwarding script recognized, got %+v", cfgSt)
-	}
-
-	// 3. Disabled custom forwarding script must remain unconfigured and untouched.
-	disabledSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/statusline.sh\",\n    \"enabled\": false\n  }\n}\n"
-	if err := os.WriteFile(c.AgySettingsFile, []byte(disabledSettings), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stDisabled, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-	if err != nil || stDisabled.Configured || !stDisabled.CustomExisting {
-		t.Fatalf("expected disabled forwarding script reported as unconfigured CustomExisting, got %+v, %v", stDisabled, err)
-	}
-	if cfgSt := c.AgyHookConfigured(); cfgSt.Configured || !cfgSt.CustomExisting {
-		t.Fatalf("expected disabled forwarding script not configured, got %+v", cfgSt)
-	}
-
-	// 4. Script with only a commented-out `aiu hook agy` must NOT be treated as configured.
-	commentedScript := filepath.Join(scriptDir, "commented.sh")
-	commentedBody := "#!/usr/bin/env bash\n# printf '%s' \"$input\" | aiu hook agy\necho ok # aiu hook agy\n"
-	if err := os.WriteFile(commentedScript, []byte(commentedBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	commentedSettings := "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"~/.gemini/antigravity-cli/commented.sh\"\n  }\n}\n"
-	if err := os.WriteFile(c.AgySettingsFile, []byte(commentedSettings), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stCommented, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-	if err != nil || stCommented.Configured || !stCommented.CustomExisting {
-		t.Fatalf("expected commented-out hook script treated as unconfigured CustomExisting, got %+v, %v", stCommented, err)
-	}
-	if cfgSt := c.AgyHookConfigured(); cfgSt.Configured || !cfgSt.CustomExisting {
-		t.Fatalf("expected commented-out hook script not configured, got %+v", cfgSt)
-	}
-}
-
-func TestSetupAgyStatusLineInvocationDetection(t *testing.T) {
-	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
-	c := newAgyTestConfig(t, now)
-
-	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
-	t.Setenv("USERPROFILE", fakeHome)
-
-	scriptDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(c.AgySettingsFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	writeSettingsCmd := func(cmd string) {
-		t.Helper()
-		b, err := json.Marshal(map[string]any{
-			"statusLine": map[string]any{
-				"type":    "command",
-				"command": cmd,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(c.AgySettingsFile, b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	inlineCases := []struct {
-		name           string
-		cmd            string
-		wantConfigured bool
-	}{
-		{
-			name:           "echo single-quoted hook text",
-			cmd:            `echo 'aiu hook agy'`,
-			wantConfigured: false,
-		},
-		{
-			name:           "inline bash comment mentioning hook",
-			cmd:            `bash -c 'my-renderer # aiu hook agy'`,
-			wantConfigured: false,
-		},
-		{
-			name:           "inline sh -lc echoing quoted hook text",
-			cmd:            `sh -lc "echo 'aiu hook agy'"`,
-			wantConfigured: false,
-		},
-		{
-			name:           "inline bash -c actually invoking hook",
-			cmd:            `bash -c 'input=$(cat); printf "%s" "$input" | aiu hook agy >/dev/null 2>&1 || true; my-renderer'`,
-			wantConfigured: true,
-		},
-		{
-			name:           "inline bash -lc with process substitution",
-			cmd:            `bash -lc 'tee >(aiu hook agy) | my-renderer'`,
-			wantConfigured: true,
-		},
-		{
-			name:           "inline bash -c with if condition",
-			cmd:            `bash -c 'if aiu hook agy; then echo rendered; fi'`,
-			wantConfigured: true,
-		},
-		{
-			name:           "inline pwsh -Command with double-quoted Windows path",
-			cmd:            `pwsh -Command '& "C:\Users\Alice\aiu.exe" hook agy; my-renderer'`,
-			wantConfigured: true,
-		},
-	}
-
-	for _, tc := range inlineCases {
-		t.Run(tc.name, func(t *testing.T) {
-			writeSettingsCmd(tc.cmd)
-			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-			if err != nil {
-				t.Fatalf("SetupAgyStatusLine(%q) error = %v", tc.cmd, err)
-			}
-			if !st.CustomExisting || st.Configured != tc.wantConfigured {
-				t.Fatalf("SetupAgyStatusLine(%q) = %+v, want CustomExisting=true Configured=%v", tc.cmd, st, tc.wantConfigured)
-			}
-			cfgSt := c.AgyHookConfigured()
-			if !cfgSt.CustomExisting || cfgSt.Configured != tc.wantConfigured {
-				t.Fatalf("AgyHookConfigured(%q) = %+v, want CustomExisting=true Configured=%v", tc.cmd, cfgSt, tc.wantConfigured)
-			}
-		})
-	}
-
-	scriptCases := []struct {
-		name           string
-		filename       string
-		body           string
-		wantConfigured bool
-	}{
-		{
-			name:     "shell script echoing quoted var and literal",
-			filename: "echo-only.sh",
-			body: `#!/usr/bin/env bash
-echo "aiu hook agy"
-AIU="$HOME/.local/bin/aiu"
-echo "$AIU hook agy"
-`,
-			wantConfigured: false,
-		},
-		{
-			name:     "python script calling subprocess array",
-			filename: "hook.py",
-			body: `#!/usr/bin/env python3
-import subprocess, sys
-data = sys.stdin.read()
-subprocess.run(["aiu", "hook", "agy"], input=data, text=True)
-print("ok")
-`,
-			wantConfigured: true,
-		},
-		{
-			name:     "python script calling multiline subprocess array",
-			filename: "hook-multiline.py",
-			body: `#!/usr/bin/env python3
-import subprocess, sys
-data = sys.stdin.read()
-subprocess.run([
-    "aiu",
-    "hook", # forward to aiu
-    "agy",
-], input=data, text=True)
-print("ok")
-`,
-			wantConfigured: true,
-		},
-		{
-			name:     "python script with commented-out multiline subprocess array",
-			filename: "hook-multiline-commented.py",
-			body: `#!/usr/bin/env python3
-# subprocess.run([
-#     "aiu",
-#     "hook",
-#     "agy",
-# ])
-args = [
-    "aiu",
-    # "hook",
-    "agy",
-]
-print("ok")
-`,
-			wantConfigured: false,
-		},
-		{
-			name:     "python script only printing text",
-			filename: "print-only.py",
-			body: `#!/usr/bin/env python3
-print("aiu hook agy")
-`,
-			wantConfigured: false,
-		},
-		{
-			name:     "powershell script with double-quoted Windows executable path",
-			filename: "ps-hook.ps1",
-			body:     "& \"C:\\Users\\Alice\\aiu.exe\" hook agy\n",
-			wantConfigured: true,
-		},
-		{
-			name:     "shell script invoking hook as if condition",
-			filename: "if-hook.sh",
-			body:     "#!/usr/bin/env bash\nif aiu hook agy; then echo rendered; fi\n",
-			wantConfigured: true,
-		},
-	}
-
-	for _, tc := range scriptCases {
-		t.Run(tc.name, func(t *testing.T) {
-			scriptPath := filepath.Join(scriptDir, tc.filename)
-			if err := os.WriteFile(scriptPath, []byte(tc.body), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			writeSettingsCmd(scriptPath)
-			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
-			if err != nil {
-				t.Fatalf("SetupAgyStatusLine(%s) error = %v", tc.filename, err)
-			}
-			if !st.CustomExisting || st.Configured != tc.wantConfigured {
-				t.Fatalf("SetupAgyStatusLine(%s) = %+v, want CustomExisting=true Configured=%v", tc.filename, st, tc.wantConfigured)
-			}
-			cfgSt := c.AgyHookConfigured()
-			if !cfgSt.CustomExisting || cfgSt.Configured != tc.wantConfigured {
-				t.Fatalf("AgyHookConfigured(%s) = %+v, want CustomExisting=true Configured=%v", tc.filename, cfgSt, tc.wantConfigured)
-			}
-		})
 	}
 }
 
@@ -666,4 +369,416 @@ func TestIngestAgyStatusLineDebounceAndLockContention(t *testing.T) {
 func jsonNumber(v float64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// agyProbeSandbox isolates statusLine probes from the developer's machine:
+// HOME and PATH point at a temp dir, agyProbeExtraPathDirs is cleared, and with
+// withAiu an `aiu` on PATH re-executes this test binary as a real `aiu hook agy`.
+func agyProbeSandbox(t *testing.T, withAiu bool) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	restoreDirs := agyProbeExtraPathDirs
+	agyProbeExtraPathDirs = nil
+	t.Cleanup(func() { agyProbeExtraPathDirs = restoreDirs })
+	timeout := agyProbeTimeout
+	t.Cleanup(func() { agyProbeTimeout = timeout })
+	agyProbeTimeout = 15 * time.Second
+	if runtime.GOOS == "windows" {
+		if withAiu {
+			t.Skip("probe fixtures are POSIX shell scripts")
+		}
+		return home
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+	if withAiu {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, filepath.Join(bin, "aiu"), "#!/bin/sh\nAIU_CORE_FAKE_AIU=1 exec '"+exe+"' \"$@\"\n")
+	}
+	return home
+}
+
+func writeExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func workingPython(t *testing.T) string {
+	t.Helper()
+	for _, dir := range []string{"/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"} {
+		path := filepath.Join(dir, "python3")
+		if out, err := exec.Command(path, "-c", "print(1)").Output(); err == nil && strings.TrimSpace(string(out)) == "1" {
+			return path
+		}
+	}
+	return ""
+}
+
+func writeAgyStatusLine(t *testing.T, c *Config, command string, enabled *bool) string {
+	t.Helper()
+	sl := map[string]any{"type": "command", "command": command}
+	if enabled != nil {
+		sl["enabled"] = *enabled
+	}
+	raw, err := json.MarshalIndent(map[string]any{"colorScheme": "tokyo night", "statusLine": sl}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(c.AgySettingsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.AgySettingsFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func assertAgySettingsUnchanged(t *testing.T, c *Config, want string) {
+	t.Helper()
+	got, err := os.ReadFile(c.AgySettingsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("custom settings.json was modified:\n%s", got)
+	}
+}
+
+func assertNoProbeLeftovers(t *testing.T, c *Config) {
+	t.Helper()
+	leftovers, _ := filepath.Glob(filepath.Join(c.Dir, "agy-probe-*"))
+	if len(leftovers) != 0 {
+		t.Fatalf("probe acknowledgements left behind: %v", leftovers)
+	}
+}
+
+// The forwarding statusline script from the bug report, verbatim.
+const agyForwardingScript = `#!/usr/bin/env bash
+input=$(cat)
+for _aiu in "$HOME/.local/bin/aiu" "$(command -v aiu 2>/dev/null)"; do
+  if [ -n "$_aiu" ] && [ -x "$_aiu" ]; then
+    (printf '%s' "$input" | "$_aiu" hook agy >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &
+    break
+  fi
+done
+echo "custom statusline"
+`
+
+func TestSetupAgyStatusLineAdoptsProvenCustomForwarders(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	python := workingPython(t)
+	cases := []struct {
+		name    string
+		command string
+		files   map[string]string // relative to HOME
+		python  bool
+	}{
+		{
+			name:    "script forwarding in the background",
+			command: "~/.gemini/antigravity-cli/statusline.sh",
+			files:   map[string]string{".gemini/antigravity-cli/statusline.sh": agyForwardingScript},
+		},
+		{
+			name:    "inline tee process substitution",
+			command: "tee >(aiu hook agy) | ~/.gemini/antigravity-cli/custom.sh",
+			files:   map[string]string{".gemini/antigravity-cli/custom.sh": "#!/bin/sh\ncat >/dev/null\necho custom\n"},
+		},
+		{
+			name:    "aiu's own suggested wrapper snippet",
+			command: AgyHookSnippet("aiu", "~/.gemini/antigravity-cli/custom.sh"),
+			files:   map[string]string{".gemini/antigravity-cli/custom.sh": "#!/bin/sh\ncat >/dev/null\necho custom\n"},
+		},
+		{
+			name:    "hook reached well after the renderer exits",
+			command: "input=$(cat); (sleep 1; printf '%s' \"$input\" | aiu hook agy) >/dev/null 2>&1 & echo custom",
+		},
+		{
+			name:    "if condition invoking hook",
+			command: "if aiu hook agy; then echo custom; fi",
+		},
+		{
+			name:    "eval runtime-assembled hook",
+			command: `eval "$(printf '%s %s %s' aiu hook agy)"`,
+		},
+		{
+			name:    "multiline python subprocess",
+			command: "PYTHON ~/forward.py",
+			files: map[string]string{
+				"forward.py": "import subprocess, sys\nsubprocess.run([\"aiu\",\n\"hook\",\n\"agy\"], stdin=sys.stdin)\nprint(\"custom\")\n",
+			},
+			python: true,
+		},
+		{
+			name:    "script checking AIU_AGY_PROBE and realistic quota field",
+			command: "~/probe-aware.sh",
+			files: map[string]string{
+				"probe-aware.sh": "#!/bin/sh\n[ \"$AIU_AGY_PROBE\" = \"1\" ] || exit 1\ninput=$(cat)\ncase \"$input\" in *'\"product\":\"antigravity\"'*) printf '%s' \"$input\" | aiu hook agy ;; esac\n",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := agyProbeSandbox(t, true)
+			command := tc.command
+			if tc.python {
+				if python == "" {
+					t.Skip("no working python3")
+				}
+				command = strings.Replace(command, "PYTHON", python, 1)
+			}
+			for rel, body := range tc.files {
+				writeExecutable(t, filepath.Join(home, rel), body)
+			}
+			c := newAgyTestConfig(t, now)
+			if err := withFileLock(c.indexLockFile(), func() error {
+				idx, err := c.LoadIndex()
+				if err != nil {
+					return err
+				}
+				addIgnoredAgy(idx, "removed@gmail.com")
+				return c.saveIndex(idx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			settings := writeAgyStatusLine(t, c, command, nil)
+
+			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+			if err != nil {
+				t.Fatalf("SetupAgyStatusLine: %v", err)
+			}
+			if !st.CustomExisting || !st.Configured || !st.AlreadyConfigured || st.ExistingCommand != command {
+				t.Fatalf("expected proven custom forwarder, got %+v", st)
+			}
+			assertAgySettingsUnchanged(t, c, settings)
+			assertNoProbeLeftovers(t, c)
+			idx, err := c.LoadIndex()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(idx.IgnoredAgy) != 0 {
+				t.Fatalf("re-opt-in must clear IgnoredAgy, got %v", idx.IgnoredAgy)
+			}
+			if len(idx.Accounts) != 0 || c.AgyActiveEmail() != "" {
+				t.Fatalf("probe payload must not be ingested: accounts=%v active=%q", idx.Accounts, c.AgyActiveEmail())
+			}
+			if hs := c.AgyHookConfigured(); !hs.Configured || !hs.CustomExisting || hs.Command != command {
+				t.Fatalf("AgyHookConfigured should report the proven forwarder, got %+v", hs)
+			}
+		})
+	}
+}
+
+// Every input that defeated the earlier static parser, plus forwarding into a
+// different AIU state dir or missing binary: none gets a real `aiu hook agy` to
+// acknowledge the probe, so none is accepted, however it is spelled.
+func TestSetupAgyStatusLineRejectsCustomCommandsThatDoNotForward(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	python := workingPython(t)
+	cases := []struct {
+		name    string
+		command string
+		files   map[string]string
+		python  bool
+	}{
+		{name: "echoed text", command: "cat >/dev/null; echo 'aiu hook agy'"},
+		{name: "comment in bash -c", command: "bash -c 'cat >/dev/null # aiu hook agy'"},
+		{name: "heredoc", command: "~/heredoc.sh", files: map[string]string{"heredoc.sh": "#!/bin/sh\ncat >/dev/null\ncat <<'EOF'\naiu hook agy\nEOF\n"}},
+		{name: "printed argv list", command: "printf '%s\\n' '[\"aiu\", \"hook\", \"agy\"]'"},
+		{name: "real python print list", command: "PYTHON ~/print.py", files: map[string]string{"print.py": "import sys\nsys.stdin.read()\nprint([\"aiu\", \"hook\", \"agy\"])\n"}, python: true},
+		{name: "dead branch", command: "cat >/dev/null; false && aiu hook agy; echo custom"},
+		{name: "hook starved of stdin", command: "aiu hook agy </dev/null; cat >/dev/null"},
+		{name: "other state dir", command: "AIU_CONFIG_DIR=\"$HOME/elsewhere\" aiu hook agy"},
+		{name: "missing aiu binary path", command: "~/broken.sh", files: map[string]string{"broken.sh": "#!/bin/sh\ninput=$(cat)\nprintf '%s' \"$input\" | \"$HOME/missing/aiu\" hook agy >/dev/null 2>&1\necho custom\n"}},
+		{name: "missing script", command: "~/.gemini/antigravity-cli/missing.sh"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := agyProbeSandbox(t, true)
+			command := tc.command
+			if tc.python {
+				if python == "" {
+					t.Skip("no working python3")
+				}
+				command = strings.Replace(command, "PYTHON", python, 1)
+			}
+			for rel, body := range tc.files {
+				writeExecutable(t, filepath.Join(home, rel), body)
+			}
+			c := newAgyTestConfig(t, now)
+			settings := writeAgyStatusLine(t, c, command, nil)
+			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+			if err != nil {
+				t.Fatalf("SetupAgyStatusLine: %v", err)
+			}
+			if !st.CustomExisting || st.Configured || st.AlreadyConfigured || st.ExistingCommand != command {
+				t.Fatalf("expected unproven custom command conflict, got %+v", st)
+			}
+			assertAgySettingsUnchanged(t, c, settings)
+			assertNoProbeLeftovers(t, c)
+			if hs := c.AgyHookConfigured(); hs.Configured || !hs.CustomExisting {
+				t.Fatalf("AgyHookConfigured must not report an unproven command, got %+v", hs)
+			}
+		})
+	}
+}
+
+func TestAgyCustomForwarderAttestationBoundaries(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	home := agyProbeSandbox(t, true)
+	runs := filepath.Join(home, "runs")
+	script := filepath.Join(home, ".gemini", "antigravity-cli", "statusline.sh")
+	writeExecutable(t, script, "#!/bin/sh\necho run >> \"$HOME/runs\"\n"+strings.TrimPrefix(agyForwardingScript, "#!/usr/bin/env bash\n"))
+	countRuns := func() int {
+		data, _ := os.ReadFile(runs)
+		return strings.Count(string(data), "run\n")
+	}
+	c := newAgyTestConfig(t, now)
+	if err := withFileLock(c.indexLockFile(), func() error {
+		return c.saveIndex(&Index{Version: 1, IgnoredAgy: []string{"removed@gmail.com"}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	command := "~/.gemini/antigravity-cli/statusline.sh"
+
+	// Disabled: reported unconfigured, left untouched, never run, and does NOT clear IgnoredAgy.
+	off := false
+	settings := writeAgyStatusLine(t, c, command, &off)
+	st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.CustomExisting || !st.Disabled || st.Configured {
+		t.Fatalf("disabled custom hook: got %+v", st)
+	}
+	assertAgySettingsUnchanged(t, c, settings)
+	if hs := c.AgyHookConfigured(); hs.Configured || !hs.Disabled {
+		t.Fatalf("disabled custom hook must report Configured=false, got %+v", hs)
+	}
+	if n := countRuns(); n != 0 {
+		t.Fatalf("a disabled statusLine command must never be run, ran %d times", n)
+	}
+	if idx, err := c.LoadIndex(); err != nil || len(idx.IgnoredAgy) != 1 {
+		t.Fatalf("disabled custom hook must not clear IgnoredAgy: idx=%+v err=%v", idx, err)
+	}
+
+	// Enabled: proven once by setup.
+	settings = writeAgyStatusLine(t, c, command, nil)
+	if st, err := c.SetupAgyStatusLine("~/.local/bin/aiu"); err != nil || !st.Configured {
+		t.Fatalf("enabled forwarder: got %+v, %v", st, err)
+	}
+	assertAgySettingsUnchanged(t, c, settings)
+	if n := countRuns(); n != 1 {
+		t.Fatalf("setup should run the command exactly once, ran %d times", n)
+	}
+
+	// Read-only checks never execute the command.
+	for range 3 {
+		if !c.AgyHookConfigured().Configured {
+			t.Fatal("proven forwarder should stay configured")
+		}
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("AgyHookConfigured executed the statusLine command (%d runs)", n)
+	}
+
+	// Disabling a proven command turns it off without touching the attestation.
+	writeAgyStatusLine(t, c, command, &off)
+	if hs := c.AgyHookConfigured(); hs.Configured || !hs.Disabled {
+		t.Fatalf("disabled proven forwarder must report Configured=false, got %+v", hs)
+	}
+
+	// The attestation binds the exact command string.
+	writeAgyStatusLine(t, c, command+" --theme dark", nil)
+	if hs := c.AgyHookConfigured(); hs.Configured || !hs.CustomExisting {
+		t.Fatalf("a changed command must not inherit the attestation, got %+v", hs)
+	}
+	if n := countRuns(); n != 1 {
+		t.Fatalf("read-only checks executed the command (%d runs)", n)
+	}
+
+	// Re-running setup re-proves: a script that stopped forwarding loses it.
+	writeAgyStatusLine(t, c, command, nil)
+	writeExecutable(t, script, "#!/bin/sh\ncat >/dev/null\necho custom\n")
+	st, err = c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil || st.Configured || !st.CustomExisting {
+		t.Fatalf("stale forwarder: got %+v, %v", st, err)
+	}
+	if hs := c.AgyHookConfigured(); hs.Configured {
+		t.Fatalf("failed re-proof must withdraw the attestation, got %+v", hs)
+	}
+}
+
+func TestSetupAgyStatusLineBoundsHungCustomCommand(t *testing.T) {
+	agyProbeSandbox(t, true)
+	agyProbeTimeout = 300 * time.Millisecond
+	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
+	settings := writeAgyStatusLine(t, c, "sleep 30 & cat >/dev/null; sleep 30", nil)
+	start := time.Now()
+	st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+	if err != nil || st.Configured || !st.CustomExisting {
+		t.Fatalf("hung command: got %+v, %v", st, err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("probe was not bounded: took %s", elapsed)
+	}
+	assertAgySettingsUnchanged(t, c, settings)
+	assertNoProbeLeftovers(t, c)
+}
+
+func TestIngestAgyStatusLineProbePayload(t *testing.T) {
+	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
+	nonce := strings.Repeat("ab", 16)
+	if saved, err := c.IngestAgyStatusLine([]byte(`{"aiu_probe":"`+nonce+`","email":"user@gmail.com"}`), ""); err != nil || saved != nil {
+		t.Fatalf("probe payload: saved=%v err=%v", saved, err)
+	}
+	if _, err := os.Stat(c.agyProbeAckFile(nonce)); err != nil {
+		t.Fatalf("probe was not acknowledged: %v", err)
+	}
+	if idx, _ := c.LoadIndex(); len(idx.Accounts) != 0 || c.AgyActiveEmail() != "" {
+		t.Fatalf("probe payload must not be ingested: %+v", idx.Accounts)
+	}
+	for _, bad := range []string{"../../escape", strings.Repeat("AB", 16), "abc"} {
+		if saved, err := c.IngestAgyStatusLine([]byte(`{"aiu_probe":"`+bad+`"}`), ""); err != nil || saved != nil {
+			t.Fatalf("malformed nonce %q: saved=%v err=%v", bad, saved, err)
+		}
+	}
+	entries, _ := filepath.Glob(filepath.Join(c.Dir, "*"))
+	if len(entries) != 1 {
+		t.Fatalf("malformed nonces must write nothing, found %v", entries)
+	}
+}
+
+func TestAgyProbeReachesUserBinDirsMissingFromPath(t *testing.T) {
+	home := agyProbeSandbox(t, false)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiu := filepath.Join(home, ".local", "bin", "aiu")
+	writeExecutable(t, aiu, "#!/bin/sh\nAIU_CORE_FAKE_AIU=1 exec '"+exe+"' \"$@\"\n")
+
+	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
+	if c.probeAgyForwarding("aiu hook agy") {
+		t.Fatal("aiu should be unreachable without ~/.local/bin in PATH or extra dirs")
+	}
+	agyProbeExtraPathDirs = []string{"~/.local/bin"}
+	if !c.probeAgyForwarding("aiu hook agy") {
+		t.Fatal("probe did not reach aiu in ~/.local/bin via agyProbeExtraPathDirs")
+	}
+	if got, want := agyProbePath(filepath.Join(home, ".local", "bin")+":/bin"), filepath.Join(home, ".local", "bin")+":/bin:"+filepath.Dir(exe); got != want {
+		t.Fatalf("agyProbePath = %q, want %q", got, want)
+	}
 }
