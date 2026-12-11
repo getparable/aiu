@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -518,6 +519,18 @@ func agyStatusLineEnabled(sl map[string]any) bool {
 // statusLine command, it is left untouched and CustomExisting is reported; it
 // is also reported Configured when a probe proves it forwards to `aiu hook agy`.
 func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
+	return c.SetupAgyStatusLineContext(context.Background(), aiuBin)
+}
+
+// SetupAgyStatusLineContext configures Antigravity CLI's official statusLine
+// hook while honoring caller cancellation during custom-command probing.
+func (c *Config) SetupAgyStatusLineContext(ctx context.Context, aiuBin string) (*AgyHookStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.AgySettingsFile == "" {
 		return nil, errors.New("Antigravity CLI settings path is not configured")
 	}
@@ -544,7 +557,7 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 		existing := strings.TrimSpace(str(sl["command"]))
 		enabled := agyStatusLineEnabled(sl)
 		if existing != "" && !isAiuAgyHookCommand(existing) {
-			return c.adoptCustomAgyStatusLine(existing, hookCmd, enabled)
+			return c.adoptCustomAgyStatusLine(ctx, existing, hookCmd, enabled)
 		}
 		stacked, _ := sl["stack_with_default"].(bool)
 		if existing == hookCmd && enabled && stacked {
@@ -596,7 +609,7 @@ func (c *Config) SetupAgyStatusLine(aiuBin string) (*AgyHookStatus, error) {
 // command is run once with a probe payload; if `aiu hook agy` acknowledges it,
 // the command is attested and reported as configured. A disabled command is
 // not run, because Antigravity would not run it either.
-func (c *Config) adoptCustomAgyStatusLine(existing, hookCmd string, enabled bool) (*AgyHookStatus, error) {
+func (c *Config) adoptCustomAgyStatusLine(ctx context.Context, existing, hookCmd string, enabled bool) (*AgyHookStatus, error) {
 	st := &AgyHookStatus{
 		CustomExisting:  true,
 		Disabled:        !enabled,
@@ -607,7 +620,13 @@ func (c *Config) adoptCustomAgyStatusLine(existing, hookCmd string, enabled bool
 	if !enabled {
 		return st, nil
 	}
-	proven := c.probeAgyForwarding(existing)
+	proven, err := c.probeAgyForwarding(ctx, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := c.recordAgyForwarding(existing, proven); err != nil {
 		return nil, err
 	}

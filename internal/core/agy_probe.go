@@ -114,30 +114,40 @@ func agyProbePayload(nonce string) ([]byte, error) {
 // probeAgyForwarding runs command once as Antigravity would, feeding it a probe
 // payload on stdin, and reports whether `aiu hook agy` acknowledged it in this
 // config's dir within the probe budget. Output is discarded and the exit
-// status is irrelevant: only the acknowledgement counts.
-func (c *Config) probeAgyForwarding(command string) bool {
+// status is irrelevant: only the acknowledgement counts. Caller cancellation
+// returns the context error without recording an attestation.
+func (c *Config) probeAgyForwarding(parent context.Context, command string) (bool, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return false, err
+	}
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return false
+		return false, nil
 	}
 	nonce := hex.EncodeToString(raw[:])
 	ack := c.agyProbeAckFile(nonce)
 	payload, err := agyProbePayload(nonce)
 	if err != nil {
-		return false
+		return false, nil
 	}
 
 	// Register ack removal before process cleanup so LIFO order ensures any
 	// probe child group is killed and reaped before the ack file is removed.
 	defer os.Remove(ack)
-	ctx, cancel := context.WithTimeout(context.Background(), agyProbeTimeout)
+	ctx, cancel := context.WithTimeout(parent, agyProbeTimeout)
 	defer cancel()
 	cmd := agyStatusLineShell(ctx, command)
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.Env = agyProbeEnv(os.Environ(), c.Dir)
 	cmd.WaitDelay = agyProbeKillLag
 	if err := cmd.Start(); err != nil {
-		return false
+		if perr := parent.Err(); perr != nil {
+			return false, perr
+		}
+		return false, nil
 	}
 	pid := cmd.Process.Pid
 	exited := make(chan struct{})
@@ -161,12 +171,21 @@ func (c *Config) probeAgyForwarding(command string) bool {
 	shellDone := false
 	var giveUpAt time.Time
 	for {
+		if err := parent.Err(); err != nil {
+			return false, err
+		}
 		if acked() {
-			return true
+			if err := parent.Err(); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		select {
 		case <-ctx.Done():
-			return acked()
+			if err := parent.Err(); err != nil {
+				return false, err
+			}
+			return acked(), nil
 		case <-waitExited:
 			waitExited = nil
 			shellDone = true
@@ -179,7 +198,10 @@ func (c *Config) probeAgyForwarding(command string) bool {
 			giveUpAt = time.Now().Add(agyProbeGrace)
 		}
 		if !giveUpAt.IsZero() && time.Now().After(giveUpAt) {
-			return acked()
+			if err := parent.Err(); err != nil {
+				return false, err
+			}
+			return acked(), nil
 		}
 	}
 }

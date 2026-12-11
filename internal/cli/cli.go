@@ -390,7 +390,7 @@ func resolveAiuHookBinaryFrom(home, exe string, exists func(string) bool) string
 
 func (a *app) add(ctx context.Context) error {
 	if a.provider() == core.Antigravity {
-		return a.addAgy()
+		return a.addAgy(ctx)
 	}
 	var s *core.SavedAccount
 	var err error
@@ -406,9 +406,9 @@ func (a *app) add(ctx context.Context) error {
 	return nil
 }
 
-func (a *app) addAgy() error {
+func (a *app) addAgy(ctx context.Context) error {
 	bin := resolveAiuHookBinary()
-	st, err := a.cfg.SetupAgyStatusLine(bin)
+	st, err := a.cfg.SetupAgyStatusLineContext(ctx, bin)
 	if err != nil {
 		return err
 	}

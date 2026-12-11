@@ -774,12 +774,12 @@ func TestAgyProbeReachesUserBinDirsMissingFromPath(t *testing.T) {
 	writeExecutable(t, aiu, "#!/bin/sh\nAIU_CORE_FAKE_AIU=1 exec '"+exe+"' \"$@\"\n")
 
 	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
-	if c.probeAgyForwarding("aiu hook agy") {
-		t.Fatal("aiu should be unreachable without ~/.local/bin in PATH or extra dirs")
+	if ok, err := c.probeAgyForwarding(context.Background(), "aiu hook agy"); err != nil || ok {
+		t.Fatalf("aiu should be unreachable without ~/.local/bin in PATH or extra dirs: ok=%v err=%v", ok, err)
 	}
 	agyProbeExtraPathDirs = []string{"~/.local/bin"}
-	if !c.probeAgyForwarding("aiu hook agy") {
-		t.Fatal("probe did not reach aiu in ~/.local/bin via agyProbeExtraPathDirs")
+	if ok, err := c.probeAgyForwarding(context.Background(), "aiu hook agy"); err != nil || !ok {
+		t.Fatalf("probe did not reach aiu in ~/.local/bin via agyProbeExtraPathDirs: ok=%v err=%v", ok, err)
 	}
 	if got, want := agyProbePath(filepath.Join(home, ".local", "bin")+":/bin"), filepath.Join(home, ".local", "bin")+":/bin:"+filepath.Dir(exe); got != want {
 		t.Fatalf("agyProbePath = %q, want %q", got, want)

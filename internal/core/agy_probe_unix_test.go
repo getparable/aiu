@@ -3,6 +3,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,5 +39,43 @@ func TestSetupAgyStatusLineKillsBackgroundChildrenAfterShellExits(t *testing.T) 
 		_ = syscall.Kill(bgPID, syscall.SIGKILL)
 		t.Fatalf("background child pid %d survived probe exit", bgPID)
 	}
+	assertNoProbeLeftovers(t, c)
+}
+
+func TestSetupAgyStatusLineContextCancellationStopsProbeAndSkipsAttestation(t *testing.T) {
+	agyProbeSandbox(t, true)
+	c := newAgyTestConfig(t, time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC))
+	if err := c.saveIndex(&Index{Version: 1, IgnoredAgy: []string{"ignored@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	settings := writeAgyStatusLine(t, c, "sleep 2 && aiu hook agy", nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(150*time.Millisecond, cancel)
+	defer timer.Stop()
+
+	start := time.Now()
+	st, err := c.SetupAgyStatusLineContext(ctx, "~/.local/bin/aiu")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) || st != nil {
+		t.Fatalf("expected context.Canceled and nil status, got st=%+v err=%v", st, err)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("cancellation took too long: %s", elapsed)
+	}
+	if hs := c.AgyHookConfigured(); hs.Configured {
+		t.Fatalf("cancelled setup must not record attestation: %+v", hs)
+	}
+	idx, err := c.LoadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.IgnoredAgy) != 1 || idx.IgnoredAgy[0] != "ignored@example.com" {
+		t.Fatalf("cancelled setup must preserve IgnoredAgy, got %+v", idx.IgnoredAgy)
+	}
+	if idx.AgyForwarder != nil {
+		t.Fatalf("cancelled setup must not write AgyForwarder, got %+v", idx.AgyForwarder)
+	}
+	assertAgySettingsUnchanged(t, c, settings)
 	assertNoProbeLeftovers(t, c)
 }

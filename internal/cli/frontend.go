@@ -184,7 +184,7 @@ func frontendCommand(ctx context.Context, cfg *core.Config, opts *options, comma
 		case core.Codex:
 			_, err = cfg.CaptureCodex(ctx, opts.label)
 		case core.Antigravity:
-			st, setupErr := cfg.SetupAgyStatusLine(resolveAiuHookBinary())
+			st, setupErr := cfg.SetupAgyStatusLineContext(ctx, resolveAiuHookBinary())
 			if setupErr != nil {
 				return "", setupErr
 			}

@@ -395,3 +395,48 @@ func TestAgyCLICustomStatusLineForwarder(t *testing.T) {
 		t.Fatal("disabled custom statusLine must report Configured=false")
 	}
 }
+
+func TestAgyCLIFrontendAddCancelDuringProbe(t *testing.T) {
+	agyCLIProbeSandbox(t, true)
+	dir := t.TempDir()
+	cfg := &core.Config{
+		Dir:             filepath.Join(dir, "aiu"),
+		AgySettingsFile: filepath.Join(dir, "settings.json"),
+		Now:             func() time.Time { return time.Now().UTC() },
+		Warn:            func(string) {},
+		Info:            func(string) {},
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.AgySettingsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestFile(cfg.AgySettingsFile, `{"statusLine":{"type":"command","command":"sleep 2 && aiu hook agy"}}`); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, parent := io.Pipe()
+	defer func() { _ = in.Close(); _ = parent.Close() }()
+	timer := time.AfterFunc(150*time.Millisecond, func() {
+		_, _ = io.WriteString(parent, "{\"cancel\":true}\n")
+	})
+	defer timer.Stop()
+
+	var out bytes.Buffer
+	start := time.Now()
+	code := runFrontend(opts, cfg, in, &out)
+	elapsed := time.Since(start)
+	if code != 130 {
+		t.Fatalf("expected cancelled exit code 130, got %d: %s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"cancelled":true`) || strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("unexpected cancelled frontend output: %s", out.String())
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("cancelled frontend probe took too long: %s", elapsed)
+	}
+	if cfg.AgyHookConfigured().Configured {
+		t.Fatal("cancelled frontend probe must not attest custom command")
+	}
+}
