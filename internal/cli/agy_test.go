@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,13 +81,19 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 		t.Fatalf("unexpected windows: %+v", row.Windows)
 	}
 
+	runFrontendOpen := func(o *options, c *core.Config, out *bytes.Buffer) int {
+		in, parent := io.Pipe()
+		defer func() { _ = in.Close(); _ = parent.Close() }()
+		return runFrontend(o, c, in, out)
+	}
+
 	// 4. `aiu frontend add --provider agy --contract-version 1` succeeds cleanly.
 	stdout.Reset()
 	opts, err = parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
 	if err != nil {
 		t.Fatalf("parse frontend add: %v", err)
 	}
-	code := runFrontend(opts, cfg, strings.NewReader(""), &stdout)
+	code := runFrontendOpen(opts, cfg, &stdout)
 	if code != 0 {
 		t.Fatalf("frontend add --provider agy exited %d: %s", code, stdout.String())
 	}
@@ -133,7 +140,7 @@ func TestAgyCLIHookAndStatus(t *testing.T) {
 
 	stdout.Reset()
 	opts, _ = parse([]string{"frontend", "add", "--provider", "agy", "--contract-version", "1"})
-	if code := runFrontend(opts, customCfg, strings.NewReader(""), &stdout); code != 0 {
+	if code := runFrontendOpen(opts, customCfg, &stdout); code != 0 {
 		t.Fatalf("frontend add --provider agy with forwarding script exited %d: %s", code, stdout.String())
 	}
 	if !strings.Contains(stdout.String(), `"ok":true`) {

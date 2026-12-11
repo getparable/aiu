@@ -638,8 +638,13 @@ func extractShellCommands(s string) [][]shellToken {
 		if quote == '"' {
 			switch {
 			case c == '\\' && i+1 < len(s):
-				i++
-				cur.WriteByte(s[i])
+				next := s[i+1]
+				if next == '"' || next == '$' || next == '`' || next == '\\' {
+					i++
+					cur.WriteByte(next)
+				} else {
+					cur.WriteByte(c)
+				}
 			case c == '"':
 				quote = 0
 			case c == '$' && i+1 < len(s) && s[i+1] == '(':
@@ -665,8 +670,13 @@ func extractShellCommands(s string) [][]shellToken {
 			flushToken()
 		case c == '\\' && i+1 < len(s):
 			inTok = true
-			i++
-			cur.WriteByte(s[i])
+			next := s[i+1]
+			if strings.IndexByte(" \t;|&()<>$'\"`#\\", next) >= 0 {
+				i++
+				cur.WriteByte(next)
+			} else {
+				cur.WriteByte(c)
+			}
 		case c == '\'' || c == '"':
 			inTok = true
 			quoted = true
@@ -797,8 +807,11 @@ func skipLeadingCommandWrappers(tokens []shellToken) int {
 				i++
 			}
 			continue
-		case !tok.quoted && (base == "command" || base == "exec" || base == "nohup" || base == "nice" || base == "time" ||
-			base == "then" || base == "do" || base == "else" || base == "elif" || base == "{" || base == "!"):
+		case !tok.quoted && (base == "if" || base == "elif" || base == "then" || base == "else" ||
+			base == "while" || base == "until" || base == "do" || base == "{" || base == "!"):
+			i++
+			continue
+		case !tok.quoted && (base == "command" || base == "exec" || base == "nohup" || base == "nice" || base == "time"):
 			i++
 			for i < len(tokens) && strings.HasPrefix(tokens[i].value, "-") {
 				i++

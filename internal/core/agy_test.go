@@ -433,6 +433,16 @@ func TestSetupAgyStatusLineInvocationDetection(t *testing.T) {
 			cmd:            `bash -lc 'tee >(aiu hook agy) | my-renderer'`,
 			wantConfigured: true,
 		},
+		{
+			name:           "inline bash -c with if condition",
+			cmd:            `bash -c 'if aiu hook agy; then echo rendered; fi'`,
+			wantConfigured: true,
+		},
+		{
+			name:           "inline pwsh -Command with double-quoted Windows path",
+			cmd:            `pwsh -Command '& "C:\Users\Alice\aiu.exe" hook agy; my-renderer'`,
+			wantConfigured: true,
+		},
 	}
 
 	for _, tc := range inlineCases {
@@ -519,6 +529,18 @@ print("ok")
 print("aiu hook agy")
 `,
 			wantConfigured: false,
+		},
+		{
+			name:     "powershell script with double-quoted Windows executable path",
+			filename: "ps-hook.ps1",
+			body:     "& \"C:\\Users\\Alice\\aiu.exe\" hook agy\n",
+			wantConfigured: true,
+		},
+		{
+			name:     "shell script invoking hook as if condition",
+			filename: "if-hook.sh",
+			body:     "#!/usr/bin/env bash\nif aiu hook agy; then echo rendered; fi\n",
+			wantConfigured: true,
 		},
 	}
 
