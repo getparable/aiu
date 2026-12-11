@@ -310,7 +310,7 @@ func toJSON(snap *core.Snapshot, now time.Time) []jsonAccount {
 	out := make([]jsonAccount, 0, len(snap.Results))
 	for _, res := range snap.Results {
 		r := res.Record
-		windows := core.NormalizeWindows(res.Usage, now)
+		windows := core.WindowsWithHistory(res, now)
 		if windows == nil {
 			windows = []core.Window{}
 		}

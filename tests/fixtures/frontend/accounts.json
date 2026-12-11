@@ -22,7 +22,8 @@
         "label": "5h session",
         "percent": 12,
         "known": true,
-        "resetsAt": "2030-01-01T05:00:00Z"
+        "resetsAt": "2030-01-01T05:00:00Z",
+        "openedAt": "2030-01-01T00:00:00Z"
       },
       {
         "key": "seven_day",
@@ -30,7 +31,8 @@
         "label": "7d all",
         "percent": 23,
         "known": true,
-        "resetsAt": "2030-01-07T00:00:00Z"
+        "resetsAt": "2030-01-07T00:00:00Z",
+        "openedAt": "2029-12-31T00:00:00Z"
       }
     ],
     "usage": {

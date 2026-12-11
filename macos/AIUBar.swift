@@ -28,13 +28,14 @@ enum Logo {
 struct LogoView: View {
     let provider: Provider
     var size: CGFloat = 14
+    var color: Color?
     var body: some View {
         Image(nsImage: Logo.image(provider))
             .resizable()
             .renderingMode(.template)
             .interpolation(.high)
             .frame(width: size, height: size)
-            .foregroundStyle(.primary)
+            .foregroundStyle(color.map(AnyShapeStyle.init) ?? AnyShapeStyle(.primary))
             .accessibilityLabel(provider.name)
     }
 }
@@ -132,6 +133,9 @@ final class Store {
     /// While the onboarding window is up, nothing else reads the Keychain, so the
     /// first prompt the user sees is the one the window has just explained.
     var onboardingOpen = false
+    /// No usage is read until `start()` has checked the Keychain, so macOS cannot
+    /// prompt before the onboarding window has explained why.
+    @ObservationIgnored private var keychainChecked = false
     var needsKeychainApproval: Bool { keychain.contains(where: \.needsApproval) }
 
     var refreshMinutes: Int {
@@ -233,11 +237,13 @@ final class Store {
     private func start() async {
         if ProcessInfo.processInfo.environment["AIU_JSON_FIXTURE"] == nil {
             await checkKeychain()
+            keychainChecked = true
             if keychain.contains(where: \.certainlyPrompts) {
                 OnboardingWindow.show(self)
                 return
             }
         }
+        keychainChecked = true
         await refresh()
     }
 
@@ -261,7 +267,7 @@ final class Store {
 
     /// Cheap to call often: aiu answers from its cache until an account's 5-minute spacing has passed.
     func refresh() async {
-        guard !loading, !onboardingOpen else { return }
+        guard keychainChecked, !loading, !onboardingOpen else { return }
         loading = true
         defer { loading = false }
         // Development aid: render a saved `aiu --json` instead of calling the CLI.
@@ -748,6 +754,7 @@ struct BankedResetControls: View {
     @Environment(Store.self) private var store
     let account: Account
     let resets: BankedResets
+    var embedded = false
     @State private var threshold = 1
 
     private var busy: Bool { store.resetBusyAccounts.contains(account.id) }
@@ -817,8 +824,8 @@ struct BankedResetControls: View {
             }
             .font(.caption)
         }
-        .padding(14)
-        .frame(width: 300)
+        .padding(embedded ? 0 : 14)
+        .frame(width: embedded ? nil : 300)
         .onAppear { threshold = resets.autoResetThresholdPercent }
         .onChange(of: resets.autoResetThresholdPercent) { _, value in threshold = value }
     }
@@ -1227,6 +1234,12 @@ enum UpdateCheck {
         var isDevelopment: Bool { state == "development" }
         /// Nothing has been asked yet, so the pane should say nothing rather than guess.
         var isUnchecked: Bool { state.isEmpty }
+
+        @MainActor var summary: String {
+            if isUnchecked { return "AIU \(SettingsView.version)" }
+            if state == "unknown", let error, !error.isEmpty { return error }
+            return detail
+        }
     }
 
     static func run(force: Bool) async -> State {
@@ -1240,13 +1253,40 @@ enum UpdateCheck {
     }
 }
 
+@MainActor
+enum AppPreference {
+    static var launchesAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+
+    /// Asks macOS once per flip. A refusal puts the toggle back and keeps the error,
+    /// without the second register or unregister an `onChange` revert would trigger.
+    static func launchAtLogin(_ isOn: Binding<Bool>, error: Binding<String?>) -> Binding<Bool> {
+        Binding {
+            isOn.wrappedValue
+        } set: { on in
+            do {
+                if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                isOn.wrappedValue = on
+                error.wrappedValue = nil
+            } catch let failure {
+                error.wrappedValue = failure.localizedDescription
+                isOn.wrappedValue = launchesAtLogin
+            }
+        }
+    }
+
+    static func showDockIcon(_ show: Bool) {
+        NSApp.setActivationPolicy(show ? .regular : .accessory)
+        if show { NSApp.activate() }
+    }
+}
+
 struct SettingsView: View {
     static let trademarkNotice = "Claude is a trademark of Anthropic, PBC. OpenAI and Codex are trademarks of OpenAI. AIU is not affiliated with or endorsed by either; their logos only label whose usage is shown."
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
 
     @Environment(Store.self) private var store
     @AppStorage("showDockIcon") private var showDockIcon = false
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLogin = AppPreference.launchesAtLogin
     @State private var launchError: String?
     @State private var link = CLILink.State()
     @State private var copiedCommand = false
@@ -1349,14 +1389,7 @@ struct SettingsView: View {
         }
     }
 
-    /// One line about where this build stands. An error only speaks up when there is no
-    /// answer to show instead, so a failed check behind a good one stays quiet.
-    private var updateSummary: String {
-        let state = store.update
-        if state.isUnchecked { return "AIU \(Self.version)" }
-        if state.state == "unknown", let error = state.error, !error.isEmpty { return error }
-        return state.detail
-    }
+    private var updateSummary: String { store.update.summary }
 
     var body: some View {
         @Bindable var store = store
@@ -1364,21 +1397,9 @@ struct SettingsView: View {
             Picker("Refresh every", selection: $store.refreshMinutes) {
                 ForEach([5, 10, 15, 30], id: \.self) { Text("\($0) min").tag($0) }
             }
-            Toggle("Launch at login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, on in
-                    do {
-                        if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                        launchError = nil
-                    } catch {
-                        launchError = error.localizedDescription
-                        launchAtLogin = SMAppService.mainApp.status == .enabled
-                    }
-                }
+            Toggle("Launch at login", isOn: AppPreference.launchAtLogin($launchAtLogin, error: $launchError))
             Toggle("Show Dock icon", isOn: $showDockIcon)
-                .onChange(of: showDockIcon) { _, show in
-                    NSApp.setActivationPolicy(show ? .regular : .accessory)
-                    if show { NSApp.activate() }
-                }
+                .onChange(of: showDockIcon) { _, show in AppPreference.showDockIcon(show) }
             if let launchError {
                 Text(launchError).font(.caption).foregroundStyle(.secondary)
             }
@@ -1426,6 +1447,7 @@ struct Panel: View {
     @State private var pane: Pane = .usage
     @State private var listHeight: CGFloat = 0
     @State private var listPosition = ScrollPosition(edge: .top)
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1469,6 +1491,10 @@ struct Panel: View {
             if pane == .usage {
                 iconButton("arrow.clockwise", help: "Refresh") { Task { await store.refresh() } }
                     .disabled(store.loading)
+                iconButton("macwindow", help: "Open dashboard") {
+                    openWindow(id: DashboardView.windowID)
+                    NSApp.activate()
+                }
                 iconButton("plus", help: "Add account") { pane = .add }
                 iconButton("gearshape", help: "Settings") { pane = .settings }
             } else {
@@ -1633,13 +1659,13 @@ struct AIUBarApp: App {
     @State private var store = Store()
 
     var body: some Scene {
-        WindowGroup("AIU Settings", id: "settings") {
-            SettingsView()
+        Window("AIU", id: DashboardView.windowID) {
+            DashboardView()
                 .environment(store)
-                .frame(width: 360)
-                .padding(16)
+                .frame(minWidth: 860, minHeight: 520)
         }
-        .defaultSize(width: 392, height: 480)
+        .defaultSize(width: 1180, height: 820)
+        .windowToolbarStyle(.unified)
 
         MenuBarExtra {
             Panel().environment(store)
