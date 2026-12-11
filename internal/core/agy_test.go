@@ -371,6 +371,146 @@ echo "custom statusline"
 	}
 }
 
+func TestSetupAgyStatusLineInvocationDetection(t *testing.T) {
+	now := time.Date(2026, 11, 22, 14, 0, 0, 0, time.UTC)
+	c := newAgyTestConfig(t, now)
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	scriptDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(c.AgySettingsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSettingsCmd := func(cmd string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{
+			"statusLine": map[string]any{
+				"type":    "command",
+				"command": cmd,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(c.AgySettingsFile, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inlineCases := []struct {
+		name           string
+		cmd            string
+		wantConfigured bool
+	}{
+		{
+			name:           "echo single-quoted hook text",
+			cmd:            `echo 'aiu hook agy'`,
+			wantConfigured: false,
+		},
+		{
+			name:           "inline bash comment mentioning hook",
+			cmd:            `bash -c 'my-renderer # aiu hook agy'`,
+			wantConfigured: false,
+		},
+		{
+			name:           "inline sh -lc echoing quoted hook text",
+			cmd:            `sh -lc "echo 'aiu hook agy'"`,
+			wantConfigured: false,
+		},
+		{
+			name:           "inline bash -c actually invoking hook",
+			cmd:            `bash -c 'input=$(cat); printf "%s" "$input" | aiu hook agy >/dev/null 2>&1 || true; my-renderer'`,
+			wantConfigured: true,
+		},
+		{
+			name:           "inline bash -lc with process substitution",
+			cmd:            `bash -lc 'tee >(aiu hook agy) | my-renderer'`,
+			wantConfigured: true,
+		},
+	}
+
+	for _, tc := range inlineCases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeSettingsCmd(tc.cmd)
+			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+			if err != nil {
+				t.Fatalf("SetupAgyStatusLine(%q) error = %v", tc.cmd, err)
+			}
+			if !st.CustomExisting || st.Configured != tc.wantConfigured {
+				t.Fatalf("SetupAgyStatusLine(%q) = %+v, want CustomExisting=true Configured=%v", tc.cmd, st, tc.wantConfigured)
+			}
+			cfgSt := c.AgyHookConfigured()
+			if !cfgSt.CustomExisting || cfgSt.Configured != tc.wantConfigured {
+				t.Fatalf("AgyHookConfigured(%q) = %+v, want CustomExisting=true Configured=%v", tc.cmd, cfgSt, tc.wantConfigured)
+			}
+		})
+	}
+
+	scriptCases := []struct {
+		name           string
+		filename       string
+		body           string
+		wantConfigured bool
+	}{
+		{
+			name:     "shell script echoing quoted var and literal",
+			filename: "echo-only.sh",
+			body: `#!/usr/bin/env bash
+echo "aiu hook agy"
+AIU="$HOME/.local/bin/aiu"
+echo "$AIU hook agy"
+`,
+			wantConfigured: false,
+		},
+		{
+			name:     "python script calling subprocess array",
+			filename: "hook.py",
+			body: `#!/usr/bin/env python3
+import subprocess, sys
+data = sys.stdin.read()
+subprocess.run(["aiu", "hook", "agy"], input=data, text=True)
+print("ok")
+`,
+			wantConfigured: true,
+		},
+		{
+			name:     "python script only printing text",
+			filename: "print-only.py",
+			body: `#!/usr/bin/env python3
+print("aiu hook agy")
+`,
+			wantConfigured: false,
+		},
+	}
+
+	for _, tc := range scriptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scriptPath := filepath.Join(scriptDir, tc.filename)
+			if err := os.WriteFile(scriptPath, []byte(tc.body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeSettingsCmd(scriptPath)
+			st, err := c.SetupAgyStatusLine("~/.local/bin/aiu")
+			if err != nil {
+				t.Fatalf("SetupAgyStatusLine(%s) error = %v", tc.filename, err)
+			}
+			if !st.CustomExisting || st.Configured != tc.wantConfigured {
+				t.Fatalf("SetupAgyStatusLine(%s) = %+v, want CustomExisting=true Configured=%v", tc.filename, st, tc.wantConfigured)
+			}
+			cfgSt := c.AgyHookConfigured()
+			if !cfgSt.CustomExisting || cfgSt.Configured != tc.wantConfigured {
+				t.Fatalf("AgyHookConfigured(%s) = %+v, want CustomExisting=true Configured=%v", tc.filename, cfgSt, tc.wantConfigured)
+			}
+		})
+	}
+}
+
 func holdTestLock(t *testing.T, path string) func() {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

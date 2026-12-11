@@ -23,8 +23,10 @@ const (
 )
 
 var (
-	agyAiuIdentRe = regexp.MustCompile(`(?i)(^|[^a-z0-9])aiu([^a-z0-9]|$)`)
-	agyHookArgsRe = regexp.MustCompile(`(?i)(^|[\s"'/(\[,;|&])hook["']?(?:\s*,\s*["']|\s+)(?:--provider(?:=|\s+|["']?\s*,\s*["']?))?(?:--)?(?:agy|antigravity)(?:["']?$|[\s"'|;&>)\],])`)
+	agyAiuIdentRe       = regexp.MustCompile(`(?i)(^|[^a-z0-9])aiu([^a-z0-9]|$)`)
+	agySubprocessCallRe = regexp.MustCompile(`(?i)["'](?:[^"'\n]*[/\\])?aiu(?:\.exe)?["']\s*,\s*(?:\[\s*)?["']hook["']\s*,\s*(?:["']--provider(?:=(?:agy|antigravity)|["']\s*,\s*["'](?:agy|antigravity))|["'](?:--)?(?:agy|antigravity))["']`)
+	agyForLoopRe        = regexp.MustCompile(`^\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$`)
+	agyVarAssignRe      = regexp.MustCompile(`^\s*(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?\$?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$`)
 )
 
 // AgyStatusLinePayload is the documented JSON payload Antigravity CLI pipes to a
@@ -446,11 +448,17 @@ func splitSimpleCommand(s string) ([]string, bool) {
 	return args, true
 }
 
+type shellToken struct {
+	value         string
+	quoted        bool
+	varExpandable bool
+}
+
 // customCommandInvokesAiuHook reports whether a non-standalone custom statusLine
 // command already forwards stdin to `aiu hook agy`, either inline (e.g. a shell
 // pipeline or wrapper) or inside the local script file it invokes.
 func customCommandInvokesAiuHook(cmd string) bool {
-	if textInvokesAiuAgyHook(cmd) {
+	if shellTextInvokesAiuHook(cmd, false, 0) {
 		return true
 	}
 	scriptPath := resolveStatusLineScriptPath(cmd)
@@ -469,28 +477,71 @@ func customCommandInvokesAiuHook(cmd string) bool {
 	if bytes.IndexByte(data[:sampleLen], 0) >= 0 {
 		return false
 	}
-	return textInvokesAiuAgyHook(string(data))
+	return shellTextInvokesAiuHook(string(data), true, 0)
 }
 
-func textInvokesAiuAgyHook(text string) bool {
-	hasAiu := false
-	hasHookArgs := false
-	for _, line := range strings.Split(text, "\n") {
-		cleaned := stripScriptComment(line)
-		if cleaned == "" {
+func shellTextInvokesAiuHook(text string, allowSubprocessArrays bool, depth int) bool {
+	if depth >= 3 {
+		return false
+	}
+	aiuVars := map[string]bool{}
+	var pending strings.Builder
+	for _, rawLine := range strings.Split(text, "\n") {
+		cleaned := stripScriptComment(strings.TrimSuffix(rawLine, "\r"))
+		if strings.TrimSpace(cleaned) == "" {
 			continue
 		}
-		if !hasAiu && agyAiuIdentRe.MatchString(cleaned) {
-			hasAiu = true
+		if pending.Len() > 0 {
+			pending.WriteByte(' ')
 		}
-		if !hasHookArgs && agyHookArgsRe.MatchString(cleaned) {
-			hasHookArgs = true
+		trimmedRight := strings.TrimRight(cleaned, " \t")
+		if hasTrailingLineContinuation(trimmedRight) {
+			pending.WriteString(trimmedRight[:len(trimmedRight)-1])
+			continue
 		}
-		if hasAiu && hasHookArgs {
+		pending.WriteString(cleaned)
+		stmt := pending.String()
+		pending.Reset()
+		if statementInvokesAiuHook(stmt, aiuVars, allowSubprocessArrays, depth) {
+			return true
+		}
+	}
+	if pending.Len() > 0 {
+		return statementInvokesAiuHook(pending.String(), aiuVars, allowSubprocessArrays, depth)
+	}
+	return false
+}
+
+func statementInvokesAiuHook(stmt string, aiuVars map[string]bool, allowSubprocessArrays bool, depth int) bool {
+	if m := agyForLoopRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
+		aiuVars[m[1]] = true
+	}
+	if m := agyVarAssignRe.FindStringSubmatch(stmt); len(m) == 3 && agyAiuIdentRe.MatchString(m[2]) {
+		aiuVars[m[1]] = true
+	}
+	if allowSubprocessArrays && agySubprocessCallRe.MatchString(stmt) {
+		return true
+	}
+	for _, tokens := range extractShellCommands(stmt) {
+		if code, isInline := extractInlineShellCode(tokens); isInline {
+			if shellTextInvokesAiuHook(code, false, depth+1) {
+				return true
+			}
+			continue
+		}
+		if commandTokensInvokeAiuHook(tokens, aiuVars) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasTrailingLineContinuation(s string) bool {
+	n := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
 }
 
 func stripScriptComment(line string) string {
@@ -503,31 +554,398 @@ func stripScriptComment(line string) string {
 	}
 	var quote rune
 	escaped := false
-	for i, r := range line {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
 		if escaped {
 			escaped = false
 			continue
 		}
 		if quote != 0 {
-			if r == '\\' && quote == '"' {
+			if c == '\\' && quote == '"' {
 				escaped = true
-			} else if r == quote {
+			} else if rune(c) == quote {
 				quote = 0
 			}
 			continue
 		}
-		switch r {
+		switch c {
 		case '\\':
 			escaped = true
 		case '\'', '"':
-			quote = r
+			quote = rune(c)
 		case '#':
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+			if i == 0 {
+				return ""
+			}
+			switch line[i-1] {
+			case ' ', '\t', ';', '|', '&', '(', ')':
 				return line[:i]
 			}
 		}
 	}
 	return line
+}
+
+func extractShellCommands(s string) [][]shellToken {
+	var cmds [][]shellToken
+	var curCmd []shellToken
+	var cur strings.Builder
+	inTok := false
+	quoted := false
+	varExpandable := false
+
+	flushToken := func() {
+		if inTok {
+			curCmd = append(curCmd, shellToken{
+				value:         cur.String(),
+				quoted:        quoted,
+				varExpandable: varExpandable,
+			})
+			cur.Reset()
+			inTok = false
+			quoted = false
+			varExpandable = false
+		}
+	}
+	flushCmd := func() {
+		flushToken()
+		if len(curCmd) > 0 {
+			cmds = append(cmds, curCmd)
+			curCmd = nil
+		}
+	}
+
+	var quote rune
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if quote == '"' {
+			switch {
+			case c == '\\' && i+1 < len(s):
+				i++
+				cur.WriteByte(s[i])
+			case c == '"':
+				quote = 0
+			case c == '$' && i+1 < len(s) && s[i+1] == '(':
+				inner, end := scanBalancedParens(s, i+1)
+				cmds = append(cmds, extractShellCommands(inner)...)
+				i = end
+			case c == '`':
+				inner, end := scanBacktickSub(s, i)
+				cmds = append(cmds, extractShellCommands(inner)...)
+				i = end
+			case c == '$':
+				varExpandable = true
+				cur.WriteByte(c)
+			default:
+				cur.WriteByte(c)
+			}
+			continue
+		}
+
+		// Unquoted context
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			flushToken()
+		case c == '\\' && i+1 < len(s):
+			inTok = true
+			i++
+			cur.WriteByte(s[i])
+		case c == '\'' || c == '"':
+			inTok = true
+			quoted = true
+			quote = rune(c)
+		case (c == '>' || c == '<') && i+1 < len(s) && s[i+1] == '(':
+			flushToken()
+			inner, end := scanBalancedParens(s, i+1)
+			cmds = append(cmds, extractShellCommands(inner)...)
+			i = end
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			inTok = true
+			inner, end := scanBalancedParens(s, i+1)
+			cmds = append(cmds, extractShellCommands(inner)...)
+			i = end
+		case c == '`':
+			inTok = true
+			inner, end := scanBacktickSub(s, i)
+			cmds = append(cmds, extractShellCommands(inner)...)
+			i = end
+		case c == ';' || c == '(' || c == ')':
+			flushCmd()
+		case c == '|':
+			if i+1 < len(s) && (s[i+1] == '|' || s[i+1] == '&') {
+				i++
+			}
+			flushCmd()
+		case c == '&':
+			curStr := cur.String()
+			if strings.HasSuffix(curStr, ">") || strings.HasSuffix(curStr, "<") {
+				inTok = true
+				cur.WriteByte(c)
+			} else if curStr == "" && i+1 < len(s) && s[i+1] == '>' {
+				inTok = true
+				cur.WriteByte(c)
+			} else {
+				if i+1 < len(s) && s[i+1] == '&' {
+					i++
+				}
+				flushCmd()
+			}
+		case c == '$':
+			inTok = true
+			varExpandable = true
+			cur.WriteByte(c)
+		default:
+			inTok = true
+			cur.WriteByte(c)
+		}
+	}
+	flushCmd()
+	return cmds
+}
+
+func scanBalancedParens(s string, openIdx int) (string, int) {
+	depth := 0
+	var quote rune
+	for i := openIdx; i < len(s); i++ {
+		c := s[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '\'', '"':
+			quote = rune(c)
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[openIdx+1 : i], i
+			}
+		}
+	}
+	return s[openIdx+1:], len(s) - 1
+}
+
+func scanBacktickSub(s string, openIdx int) (string, int) {
+	for i := openIdx + 1; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if s[i] == '`' {
+			return s[openIdx+1 : i], i
+		}
+	}
+	return s[openIdx+1:], len(s) - 1
+}
+
+func skipLeadingCommandWrappers(tokens []shellToken) int {
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if !tok.quoted && isRedirectionOperatorToken(tok.value) {
+			i += 2
+			continue
+		}
+		if !tok.quoted && hasRedirectionPrefix(tok.value) {
+			i++
+			continue
+		}
+		if !tok.quoted && isEnvAssignment(tok.value) {
+			i++
+			continue
+		}
+		base := commandBaseName(tok.value)
+		switch {
+		case base == "env":
+			i++
+			for i < len(tokens) && (strings.HasPrefix(tokens[i].value, "-") || (!tokens[i].quoted && isEnvAssignment(tokens[i].value))) {
+				i++
+			}
+			continue
+		case !tok.quoted && (base == "command" || base == "exec" || base == "nohup" || base == "nice" || base == "time" ||
+			base == "then" || base == "do" || base == "else" || base == "elif" || base == "{" || base == "!"):
+			i++
+			for i < len(tokens) && strings.HasPrefix(tokens[i].value, "-") {
+				i++
+			}
+			continue
+		case !tok.quoted && tok.value == "&":
+			i++
+			continue
+		}
+		break
+	}
+	return i
+}
+
+func extractInlineShellCode(tokens []shellToken) (string, bool) {
+	i := skipLeadingCommandWrappers(tokens)
+	if i >= len(tokens) {
+		return "", false
+	}
+	interp := commandBaseName(tokens[i].value)
+	switch interp {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd":
+	default:
+		return "", false
+	}
+	i++
+	for i < len(tokens) {
+		arg := tokens[i].value
+		if arg == "--" {
+			return "", false
+		}
+		if isInlineCodeFlag(interp, arg) {
+			if i+1 < len(tokens) {
+				return tokens[i+1].value, true
+			}
+			return "", false
+		}
+		if strings.HasPrefix(arg, "-") || (interp == "cmd" && strings.HasPrefix(arg, "/")) {
+			i++
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func commandTokensInvokeAiuHook(tokens []shellToken, aiuVars map[string]bool) bool {
+	i := skipLeadingCommandWrappers(tokens)
+	if i >= len(tokens) {
+		return false
+	}
+	cmdTok := tokens[i]
+	isAiu := commandBaseName(cmdTok.value) == "aiu"
+	if !isAiu && cmdTok.varExpandable {
+		if varName := extractShellVarName(cmdTok.value); varName != "" && aiuVars[varName] {
+			isAiu = true
+		}
+	}
+	if !isAiu {
+		return false
+	}
+	args := filterRedirectionTokens(tokens[i+1:])
+	return isAgyHookInvocationArgs(args)
+}
+
+func extractShellVarName(s string) string {
+	if !strings.HasPrefix(s, "$") {
+		return ""
+	}
+	rest := s[1:]
+	if strings.HasPrefix(rest, "{") && strings.HasSuffix(rest, "}") {
+		rest = rest[1 : len(rest)-1]
+	}
+	if rest == "" {
+		return ""
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !isValid {
+			return ""
+		}
+	}
+	return rest
+}
+
+func isRedirectionOperatorToken(s string) bool {
+	switch s {
+	case ">", ">>", "<", "<<", "<<<", "<>", ">&", "<&", "1>", "1>>", "2>", "2>>", "&>", "&>>":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasRedirectionPrefix(s string) bool {
+	if strings.HasPrefix(s, ">") || strings.HasPrefix(s, "<") || strings.HasPrefix(s, "&>") {
+		return true
+	}
+	if len(s) >= 2 && s[0] >= '0' && s[0] <= '9' && (s[1] == '>' || s[1] == '<') {
+		return true
+	}
+	return false
+}
+
+func filterRedirectionTokens(tokens []shellToken) []string {
+	var out []string
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if !tok.quoted && isRedirectionOperatorToken(tok.value) {
+			i++
+			continue
+		}
+		if !tok.quoted && hasRedirectionPrefix(tok.value) {
+			continue
+		}
+		out = append(out, tok.value)
+	}
+	return out
+}
+
+func isAgyHookInvocationArgs(args []string) bool {
+	if len(args) < 2 || !strings.EqualFold(args[0], "hook") {
+		return false
+	}
+	hasAgy := false
+	for i := 1; i < len(args); i++ {
+		arg := strings.ToLower(args[i])
+		switch {
+		case arg == "agy" || arg == "antigravity" || arg == "--agy" || arg == "--antigravity":
+			hasAgy = true
+		case arg == "--provider=agy" || arg == "--provider=antigravity":
+			hasAgy = true
+		case arg == "--provider":
+			if i+1 >= len(args) {
+				return false
+			}
+			val := strings.ToLower(args[i+1])
+			if val != "agy" && val != "antigravity" {
+				return false
+			}
+			hasAgy = true
+			i++
+		case strings.HasPrefix(arg, "--provider="):
+			return false
+		case arg == "--label" || arg == "-l":
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(arg, "--label="):
+		default:
+			return false
+		}
+	}
+	return hasAgy
 }
 
 func resolveStatusLineScriptPath(cmd string) string {
@@ -605,7 +1023,24 @@ func isScriptInterpreter(name string) bool {
 func isInlineCodeFlag(interp, arg string) bool {
 	lower := strings.ToLower(arg)
 	switch interp {
-	case "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3":
+	case "sh", "bash", "zsh", "dash", "ksh", "fish":
+		if lower == "-c" {
+			return true
+		}
+		if len(lower) > 2 && strings.HasPrefix(lower, "-") && !strings.HasPrefix(lower, "--") {
+			hasC := false
+			for _, c := range lower[1:] {
+				if c < 'a' || c > 'z' {
+					return false
+				}
+				if c == 'c' {
+					hasC = true
+				}
+			}
+			return hasC
+		}
+		return false
+	case "python", "python3":
 		return lower == "-c"
 	case "pwsh", "powershell":
 		return lower == "-c" || lower == "-command" || lower == "-encodedcommand" || lower == "-enc"
