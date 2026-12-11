@@ -295,3 +295,199 @@ func TestParseAgyProfileHelpers(t *testing.T) {
 		t.Fatalf("expected HOME=/tmp/profile-1 in profile env")
 	}
 }
+
+func TestCollectAgyProfilePreservesNewerStatusLine(t *testing.T) {
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+	advanceNow := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		now = now.Add(d)
+		ts := now
+		clockMu.Unlock()
+		return ts
+	}
+
+	c := newAgyTestConfig(t, now)
+	c.Now = getNow
+
+	var modeMu sync.Mutex
+	mode := "initial"
+	var hookSnapTime time.Time
+
+	c.RunAgy = func(_ context.Context, _ string, args []string, _ AgyExecIO) ([]byte, error) {
+		switch {
+		case len(args) >= 1 && args[0] == "login" && !slices.Contains(args, "--status"):
+			return nil, nil
+		case len(args) == 2 && args[0] == "login" && args[1] == "--status":
+			return []byte("Signed in as race@gmail.com (Google OAuth).\n"), nil
+		case len(args) == 2 && args[0] == "usage" && args[1] == "--json":
+			modeMu.Lock()
+			curMode := mode
+			modeMu.Unlock()
+			switch curMode {
+			case "initial":
+				return agyUsageSampleJSON(0.9, 0.8, 1.0, 0.9, getNow().Add(3*time.Hour), getNow().Add(5*24*time.Hour)), nil
+			case "concurrent_success":
+				ts := advanceNow(2 * time.Second)
+				modeMu.Lock()
+				hookSnapTime = ts
+				modeMu.Unlock()
+				payload := fmt.Sprintf(`{"product":"antigravity","email":"race@gmail.com","plan_tier":"Ultra","quota":{"gemini-5h":{"remaining_fraction":0.42,"reset_time":%q}}}`, ts.Add(3*time.Hour).Format(time.RFC3339))
+				if _, err := c.IngestAgyStatusLine([]byte(payload), ""); err != nil {
+					return nil, err
+				}
+				advanceNow(time.Second)
+				return agyUsageSampleJSON(0.9, 0.8, 1.0, 0.9, ts.Add(3*time.Hour), ts.Add(5*24*time.Hour)), nil
+			case "concurrent_error":
+				ts := advanceNow(2 * time.Second)
+				modeMu.Lock()
+				hookSnapTime = ts
+				modeMu.Unlock()
+				payload := fmt.Sprintf(`{"product":"antigravity","email":"race@gmail.com","plan_tier":"Ultra","quota":{"gemini-5h":{"remaining_fraction":0.25,"reset_time":%q}}}`, ts.Add(3*time.Hour).Format(time.RFC3339))
+				if _, err := c.IngestAgyStatusLine([]byte(payload), ""); err != nil {
+					return nil, err
+				}
+				advanceNow(time.Second)
+				return nil, errors.New("Error: Please sign in to view account usage.")
+			default:
+				return nil, fmt.Errorf("unexpected mode %q", curMode)
+			}
+		default:
+			return nil, fmt.Errorf("unexpected args: %v", args)
+		}
+	}
+
+	saved, err := c.LoginAgyProfile(context.Background(), AgyLoginOptions{Label: "race"})
+	if err != nil {
+		t.Fatalf("LoginAgyProfile failed: %v", err)
+	}
+	key := saved.Record.StoreKey()
+
+	// 1. Success path: statusLine arrives during poll; newer snapshot and FetchedAt must win.
+	modeMu.Lock()
+	mode = "concurrent_success"
+	modeMu.Unlock()
+	setNow(getNow().Add(MinFetchSpacing + time.Minute))
+
+	snap, err := c.Collect(context.Background(), CollectOptions{Providers: []Provider{Antigravity}})
+	if err != nil {
+		t.Fatalf("Collect (success race) failed: %v", err)
+	}
+	if len(snap.Results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(snap.Results))
+	}
+	res := snap.Results[0]
+	wantFetchedAt := hookSnapTime.UnixMilli()
+	if res.FetchedAt != wantFetchedAt {
+		t.Fatalf("expected FetchedAt=%d (newer statusLine), got %d", wantFetchedAt, res.FetchedAt)
+	}
+	ws := NormalizeWindows(res.Usage, getNow())
+	if len(ws) == 0 || ws[0].Percent != 58 {
+		t.Fatalf("expected newer statusLine reading (58%% used), got %+v", ws)
+	}
+	if cached := c.readCache()[key]; cached == nil || cached.FetchedAt != wantFetchedAt {
+		t.Fatalf("expected cache FetchedAt=%d preserved, got %+v", wantFetchedAt, cached)
+	}
+
+	// 2. Error path: statusLine arrives during failing poll; newer snapshot must not be tainted.
+	modeMu.Lock()
+	mode = "concurrent_error"
+	modeMu.Unlock()
+	setNow(getNow().Add(MinFetchSpacing + time.Minute))
+
+	snap2, err := c.Collect(context.Background(), CollectOptions{Providers: []Provider{Antigravity}})
+	if err != nil {
+		t.Fatalf("Collect (error race) failed: %v", err)
+	}
+	if len(snap2.Results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(snap2.Results))
+	}
+	res2 := snap2.Results[0]
+	wantFetchedAt2 := hookSnapTime.UnixMilli()
+	if res2.FetchedAt != wantFetchedAt2 || res2.Stale != "" || res2.Err != "" || res2.NeedsLogin {
+		t.Fatalf("expected clean newer statusLine result (FetchedAt=%d), got FetchedAt=%d Stale=%q Err=%q NeedsLogin=%v",
+			wantFetchedAt2, res2.FetchedAt, res2.Stale, res2.Err, res2.NeedsLogin)
+	}
+	ws2 := NormalizeWindows(res2.Usage, getNow())
+	if len(ws2) == 0 || ws2[0].Percent != 75 {
+		t.Fatalf("expected newer statusLine reading (75%% used), got %+v", ws2)
+	}
+	if cached := c.readCache()[key]; cached == nil || cached.FetchedAt != wantFetchedAt2 || cached.LastError != "" {
+		t.Fatalf("expected clean cache entry without LastError, got %+v", cached)
+	}
+}
+
+func TestCollectAgyProfileRolloverBoundedWhenUpstreamResetStale(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+	now := t0
+	c := newAgyTestConfig(t, now)
+	c.Now = func() time.Time { return now }
+
+	staleReset := t0.Add(2 * time.Minute)
+	weeklyReset := t0.Add(5 * 24 * time.Hour)
+	var usageCalls int
+
+	c.RunAgy = func(_ context.Context, _ string, args []string, _ AgyExecIO) ([]byte, error) {
+		switch {
+		case len(args) >= 1 && args[0] == "login" && !slices.Contains(args, "--status"):
+			return nil, nil
+		case len(args) == 2 && args[0] == "login" && args[1] == "--status":
+			return []byte("Signed in as stale-reset@gmail.com (Google OAuth).\n"), nil
+		case len(args) == 2 && args[0] == "usage" && args[1] == "--json":
+			usageCalls++
+			return agyUsageSampleJSON(0.8, 0.6, 1.0, 0.9, staleReset, weeklyReset), nil
+		default:
+			return nil, fmt.Errorf("unexpected args: %v", args)
+		}
+	}
+
+	if _, err := c.LoginAgyProfile(context.Background(), AgyLoginOptions{Label: "bounded"}); err != nil {
+		t.Fatalf("LoginAgyProfile failed: %v", err)
+	}
+	usageCalls = 0
+
+	// 1. Advance past reset_time: first Collect triggers one rollover poll even though upstream still returns staleReset.
+	now = t0.Add(2*time.Minute + 30*time.Second)
+	snap1, err := c.Collect(context.Background(), CollectOptions{Providers: []Provider{Antigravity}})
+	if err != nil {
+		t.Fatalf("first Collect failed: %v", err)
+	}
+	if usageCalls != 1 {
+		t.Fatalf("expected 1 rollover poll, got %d", usageCalls)
+	}
+	if len(snap1.Results) != 1 || snap1.Results[0].Stale != "" {
+		t.Fatalf("expected fresh non-stale result after rollover poll, got %+v", snap1.Results)
+	}
+
+	// 2. Subsequent Collect within MinFetchSpacing must NOT re-poll or mark stale despite upstream's elapsed reset_time.
+	now = t0.Add(2*time.Minute + 35*time.Second)
+	snap2, err := c.Collect(context.Background(), CollectOptions{Providers: []Provider{Antigravity}})
+	if err != nil {
+		t.Fatalf("second Collect failed: %v", err)
+	}
+	if usageCalls != 1 {
+		t.Fatalf("expected 0 additional polls within MinFetchSpacing, got total=%d", usageCalls)
+	}
+	if len(snap2.Results) != 1 || snap2.Results[0].Stale != "" {
+		t.Fatalf("expected non-stale cached result within MinFetchSpacing, got %+v", snap2.Results)
+	}
+
+	// 3. Once MinFetchSpacing elapses, Collect polls again normally.
+	now = t0.Add(2*time.Minute + 30*time.Second + MinFetchSpacing + time.Second)
+	if _, err := c.Collect(context.Background(), CollectOptions{Providers: []Provider{Antigravity}}); err != nil {
+		t.Fatalf("third Collect failed: %v", err)
+	}
+	if usageCalls != 2 {
+		t.Fatalf("expected poll after MinFetchSpacing elapsed, got total=%d", usageCalls)
+	}
+}

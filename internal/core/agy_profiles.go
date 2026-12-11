@@ -315,11 +315,22 @@ func (c *Config) LoginAgyProfile(ctx context.Context, opts AgyLoginOptions) (*Sa
 		return nil, err
 	}
 
+	_ = c.withCacheLock(func(data cache) bool {
+		e := data[saved.Record.StoreKey()]
+		if e == nil || e.LastError == "" {
+			return false
+		}
+		e.LastError = ""
+		e.AttemptedAt = 0
+		return true
+	})
+
 	// Best-effort initial usage fetch so `aiu` immediately has live windows.
+	pollStartMs := c.now().UnixMilli()
 	usageCtx, cancelUsage := context.WithTimeout(ctx, agyProfileTimeout)
 	defer cancelUsage()
 	if quota, usageErr := c.fetchAgyProfileUsage(usageCtx, finalDir); usageErr == nil {
-		_ = c.storeAgyProfileUsage(saved.Record, quota, c.now().UTC())
+		_, _, _ = c.storeAgyProfileUsage(saved.Record, quota, pollStartMs, c.now().UTC())
 	} else {
 		c.Warn(fmt.Sprintf("signed in to %s, but initial `agy usage` check failed: %v", email, usageErr))
 	}
@@ -424,11 +435,53 @@ func (c *Config) fetchAgyProfileUsage(ctx context.Context, profileDir string) (m
 	return parseAgyUsageJSON(out)
 }
 
-func (c *Config) storeAgyProfileUsage(r *Record, quota map[string]AgyQuotaBucket, now time.Time) error {
-	nowMs := now.UnixMilli()
+// agyRolledOverSince reports whether any quota bucket in raw reset strictly after
+// fetchedAtMs and at or before now, keeping rollover polling bounded when upstream
+// still reports an already-elapsed reset_time.
+func agyRolledOverSince(raw json.RawMessage, fetchedAtMs int64, now time.Time) bool {
+	var body map[string]any
+	if json.Unmarshal(raw, &body) != nil {
+		return false
+	}
+	quota := obj(body["quota"])
+	if len(quota) == 0 {
+		return false
+	}
+	envFetchedAt, _ := time.Parse(time.RFC3339Nano, str(body["fetched_at"]))
+	if fetchedAtMs <= 0 && !envFetchedAt.IsZero() {
+		fetchedAtMs = envFetchedAt.UnixMilli()
+	}
+	for _, v := range quota {
+		b := obj(v)
+		if b == nil {
+			continue
+		}
+		if _, hasFrac := num(b["remaining_fraction"]); !hasFrac {
+			continue
+		}
+		at, ok := agyBucketResetTime(b, envFetchedAt)
+		if !ok || at.After(now) {
+			continue
+		}
+		if fetchedAtMs > 0 && at.UnixMilli() <= fetchedAtMs {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (c *Config) storeAgyProfileUsage(r *Record, quota map[string]AgyQuotaBucket, pollStartMs int64, completedAt time.Time) (json.RawMessage, int64, error) {
+	completedMs := max(completedAt.UnixMilli(), pollStartMs)
 	key := r.StoreKey()
-	return c.withCacheLock(func(data cache) bool {
+	var outUsage json.RawMessage
+	var outFetchedAt int64
+	err := c.withCacheLock(func(data cache) bool {
 		e := data[key]
+		if e != nil && len(e.Usage) > 0 && e.FetchedAt > pollStartMs {
+			outUsage, outFetchedAt = e.Usage, e.FetchedAt
+			return false
+		}
 		if e == nil {
 			e = &cacheEntry{}
 		}
@@ -442,7 +495,7 @@ func (c *Config) storeAgyProfileUsage(r *Record, quota map[string]AgyQuotaBucket
 		env := agyUsageEnvelope{
 			Source:    agyUsageSource,
 			PlanTier:  planTier,
-			FetchedAt: now.UTC().Format(time.RFC3339),
+			FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339),
 			Quota:     quota,
 		}
 		raw, err := json.Marshal(env)
@@ -450,12 +503,14 @@ func (c *Config) storeAgyProfileUsage(r *Record, quota map[string]AgyQuotaBucket
 			return false
 		}
 		e.Usage = raw
-		e.FetchedAt = nowMs
-		e.AttemptedAt = nowMs
+		e.FetchedAt = completedMs
+		e.AttemptedAt = max(e.AttemptedAt, completedMs)
 		e.LastError = ""
 		data[key] = e
+		outUsage, outFetchedAt = raw, completedMs
 		return true
 	})
+	return outUsage, outFetchedAt, err
 }
 
 func (c *Config) claimAgyProfilePoll(key string, now time.Time) (bool, cacheEntry) {
@@ -466,7 +521,7 @@ func (c *Config) claimAgyProfilePoll(key string, now time.Time) (bool, cacheEntr
 		e := data[key]
 		if e != nil {
 			snapshot = *e
-			rolled := len(e.Usage) > 0 && agyHasRolledOver(e.Usage, now)
+			rolled := len(e.Usage) > 0 && agyRolledOverSince(e.Usage, e.FetchedAt, now)
 			if len(e.Usage) > 0 && e.FetchedAt > 0 && nowMs-e.FetchedAt < MinFetchSpacing.Milliseconds() && !rolled {
 				return false
 			}
@@ -489,23 +544,23 @@ func (c *Config) claimAgyProfilePoll(key string, now time.Time) (bool, cacheEntr
 }
 
 func (c *Config) fillAgyProfileResult(ctx context.Context, res *Result, cached *cacheEntry) {
-	now := c.now()
-	nowMs := now.UnixMilli()
-	if cached != nil && len(cached.Usage) > 0 && cached.FetchedAt > 0 &&
-		nowMs-cached.FetchedAt < MinFetchSpacing.Milliseconds() && !agyHasRolledOver(cached.Usage, now) {
+	pollStart := c.now()
+	pollStartMs := pollStart.UnixMilli()
+	if cached != nil && len(cached.Usage) > 0 && cached.FetchedAt > 0 && cached.LastError == "" &&
+		pollStartMs-cached.FetchedAt < MinFetchSpacing.Milliseconds() && !agyRolledOverSince(cached.Usage, cached.FetchedAt, pollStart) {
 		res.Usage, res.FetchedAt = cached.Usage, cached.FetchedAt
 		return
 	}
 
 	key := res.Record.StoreKey()
-	shouldPoll, prev := c.claimAgyProfilePoll(key, now)
+	shouldPoll, prev := c.claimAgyProfilePoll(key, pollStart)
 	if !shouldPoll {
 		if len(prev.Usage) > 0 {
 			res.Usage, res.FetchedAt = prev.Usage, prev.FetchedAt
 			if prev.LastError != "" {
 				res.Stale = prev.LastError
 				res.NeedsLogin = isAgyAuthError(prev.LastError)
-			} else if agyHasRolledOver(prev.Usage, now) {
+			} else if agyRolledOverSince(prev.Usage, prev.FetchedAt, pollStart) {
 				res.Stale = "window reset since last agy reading"
 			}
 			return
@@ -539,14 +594,41 @@ func (c *Config) fillAgyProfileResult(ctx context.Context, res *Result, cached *
 			return
 		}
 		msg := Redact(err.Error())
-		c.cacheUpdate(key, func(e *cacheEntry) *cacheEntry {
-			e.AttemptedAt = nowMs
+		var newerUsage, fallbackUsage json.RawMessage
+		var newerFetchedAt, fallbackFetchedAt int64
+		var preservedNewer bool
+		lockErr := c.withCacheLock(func(data cache) bool {
+			e := data[key]
+			if e != nil && len(e.Usage) > 0 && e.FetchedAt > pollStartMs {
+				preservedNewer = true
+				newerUsage, newerFetchedAt = e.Usage, e.FetchedAt
+				return false
+			}
+			if e == nil {
+				e = &cacheEntry{}
+			}
+			completedMs := max(c.now().UnixMilli(), pollStartMs)
+			e.AttemptedAt = max(e.AttemptedAt, completedMs)
 			e.LastError = msg
-			return e
+			data[key] = e
+			if len(e.Usage) > 0 {
+				fallbackUsage, fallbackFetchedAt = e.Usage, e.FetchedAt
+			}
+			return true
 		})
+		if preservedNewer {
+			res.Usage, res.FetchedAt = newerUsage, newerFetchedAt
+			return
+		}
+		if lockErr != nil {
+			c.Warn("could not update the usage cache: " + lockErr.Error())
+			if len(prev.Usage) > 0 {
+				fallbackUsage, fallbackFetchedAt = prev.Usage, prev.FetchedAt
+			}
+		}
 		authErr := isAgyAuthError(msg)
-		if len(prev.Usage) > 0 {
-			res.Usage, res.FetchedAt = prev.Usage, prev.FetchedAt
+		if len(fallbackUsage) > 0 {
+			res.Usage, res.FetchedAt = fallbackUsage, fallbackFetchedAt
 			res.Stale = msg
 			res.NeedsLogin = authErr
 			return
@@ -556,19 +638,19 @@ func (c *Config) fillAgyProfileResult(ctx context.Context, res *Result, cached *
 		return
 	}
 
-	if storeErr := c.storeAgyProfileUsage(res.Record, quota, now); storeErr == nil {
-		if updated := c.readCache()[key]; updated != nil && len(updated.Usage) > 0 {
-			res.Usage, res.FetchedAt = updated.Usage, updated.FetchedAt
-			return
-		}
+	completedAt := c.now().UTC()
+	if usage, fetchedAt, storeErr := c.storeAgyProfileUsage(res.Record, quota, pollStartMs, completedAt); storeErr == nil && len(usage) > 0 {
+		res.Usage, res.FetchedAt = usage, fetchedAt
+		return
 	}
+	completedMs := max(completedAt.UnixMilli(), pollStartMs)
 	env := agyUsageEnvelope{
 		Source:    agyUsageSource,
 		PlanTier:  res.Record.PlanType,
-		FetchedAt: now.UTC().Format(time.RFC3339),
+		FetchedAt: msToTime(completedMs).UTC().Format(time.RFC3339),
 		Quota:     quota,
 	}
 	if raw, marshalErr := json.Marshal(env); marshalErr == nil {
-		res.Usage, res.FetchedAt = raw, nowMs
+		res.Usage, res.FetchedAt = raw, completedMs
 	}
 }
