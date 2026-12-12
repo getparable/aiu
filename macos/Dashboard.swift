@@ -285,11 +285,11 @@ struct PaceGauge: View {
     var body: some View {
         Canvas { context, size in
             let lineWidth: CGFloat = 14
-            let drop = sin(20 * Double.pi / 180)
+            let drop = sin(20 * CGFloat.pi / 180)
             let radius = min((size.width - lineWidth) / 2, (size.height - lineWidth - 18) / (1 + drop))
             let center = CGPoint(x: size.width / 2, y: lineWidth / 2 + radius)
             func point(_ share: Double, _ r: CGFloat = radius) -> CGPoint {
-                let angle = (Self.start + Self.sweep * share) * .pi / 180
+                let angle = CGFloat(Self.start + Self.sweep * share) * .pi / 180
                 return CGPoint(x: center.x + r * cos(angle), y: center.y + r * sin(angle))
             }
             func arc(to share: Double) -> Path {
