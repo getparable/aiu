@@ -499,3 +499,47 @@ func TestCollectAgyProfileRolloverBoundedWhenUpstreamResetStale(t *testing.T) {
 		t.Fatalf("expected poll after MinFetchSpacing elapsed, got total=%d", usageCalls)
 	}
 }
+
+func TestAgyHomeRecordedForStatusLineAndProfile(t *testing.T) {
+	c := newAgyTestConfig(t, time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC))
+	customHome := filepath.Join(t.TempDir(), "agy-home-alt")
+	t.Setenv("HOME", customHome)
+
+	payload := []byte(`{"email":"alt@gmail.com","plan_tier":"Google AI Ultra","quota":{"gemini-5h":{"remaining_fraction":0.8}}}`)
+	saved, err := c.IngestAgyStatusLine(payload, "alt")
+	if err != nil {
+		t.Fatalf("IngestAgyStatusLine failed: %v", err)
+	}
+	if saved == nil || saved.Record.AgyHome != customHome {
+		t.Fatalf("expected AgyHome=%q on ingest, got %+v", customHome, saved)
+	}
+
+	idx, err := c.LoadIndex()
+	if err != nil {
+		t.Fatalf("LoadIndex failed: %v", err)
+	}
+	recs, err := c.LoadRecords(idx)
+	if err != nil {
+		t.Fatalf("LoadRecords failed: %v", err)
+	}
+	if len(recs) != 1 || recs[0].AgyHome != customHome {
+		t.Fatalf("expected LoadRecords to preserve AgyHome=%q, got %+v", customHome, recs)
+	}
+
+	env := agyProfileEnv(customHome)
+	if !slices.Contains(env, "HOME="+customHome) || !slices.Contains(env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1") {
+		t.Fatalf("expected agyProfileEnv to set isolated HOME and AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, got %v", env)
+	}
+
+	// Legacy profile with .gemini/antigravity-unified-session omits AGY_CLI_FORCE_FILE_TOKEN_STORAGE.
+	if err := os.MkdirAll(filepath.Join(customHome, ".gemini"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customHome, ".gemini", "antigravity-unified-session"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyEnv := agyProfileEnv(customHome)
+	if slices.Contains(legacyEnv, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1") {
+		t.Fatalf("expected legacy profile to omit AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, got %v", legacyEnv)
+	}
+}
