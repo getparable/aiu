@@ -111,6 +111,8 @@ struct Account: Decodable, Identifiable, Hashable {
     let orgName: String?
     let active: Bool
     let tier: String?
+    let agyProfile: String?
+    let agyHome: String?
     let login: LoginHealth
     let readOnly: Bool
     let canSwitch: Bool
@@ -147,6 +149,67 @@ struct Account: Decodable, Identifiable, Hashable {
     var distinctOrgName: String? {
         guard let orgName, !orgName.isEmpty, !orgName.hasSuffix("'s Organization") else { return nil }
         return orgName
+    }
+
+    var hasIsolatedAgyProfile: Bool {
+        kind == .antigravity && !(agyProfile ?? "").isEmpty
+    }
+
+    var isPrimaryAgyHome: Bool {
+        guard kind == .antigravity, !hasIsolatedAgyProfile, let agyHome, !agyHome.isEmpty else { return false }
+        return agyHome == NSHomeDirectory()
+    }
+
+    var hasCustomAgyHome: Bool {
+        guard kind == .antigravity, !hasIsolatedAgyProfile, let agyHome, !agyHome.isEmpty else { return false }
+        return agyHome != NSHomeDirectory()
+    }
+
+    var displayAgyHome: String? {
+        guard kind == .antigravity, let agyHome, !agyHome.isEmpty else { return nil }
+        let userHome = NSHomeDirectory()
+        if agyHome == userHome { return "~ (primary — not isolated)" }
+        if agyHome.hasPrefix(userHome + "/") {
+            return "~" + agyHome.dropFirst(userHome.count)
+        }
+        return agyHome
+    }
+
+    /// Safe terminal command to refresh or sign in to this Antigravity account without
+    /// logging out or clobbering the user's primary ~/.gemini session.
+    var agySafeCommand: String? {
+        guard kind == .antigravity else { return nil }
+        if hasIsolatedAgyProfile {
+            return "aiu login --agy \(shellQuote("agy:\(label)"))"
+        }
+        if hasCustomAgyHome, let agyHome {
+            return "HOME=\(shellQuote(agyHome)) agy"
+        }
+        return "aiu login --agy --label \(shellQuote(label))"
+    }
+
+    var agySafeCommandTitle: String {
+        if hasIsolatedAgyProfile { return "Copy Relink Cmd" }
+        if hasCustomAgyHome { return "Copy Refresh Cmd" }
+        return "Copy Isolated Login Cmd"
+    }
+
+    var agySafeCommandHelp: String {
+        if hasIsolatedAgyProfile {
+            return "Copies `\(agySafeCommand ?? "")` to re-authenticate this isolated agy profile without touching your primary ~/.gemini login."
+        }
+        if hasCustomAgyHome {
+            return "Copies `\(agySafeCommand ?? "")` to open agy in this account's recorded HOME without affecting other accounts."
+        }
+        return "Copies `\(agySafeCommand ?? "")` to sign in using an isolated HOME directory so your active agy login is untouched."
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/@-")
+        if !value.isEmpty && value.unicodeScalars.allSatisfy({ safe.contains($0) }) {
+            return value
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
 

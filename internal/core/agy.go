@@ -92,7 +92,8 @@ func (c *Config) IngestAgyStatusLine(data []byte, label string) (*SavedAccount, 
 	// Fast path: skip locking/rewriting accounts.json when the account is already
 	// indexed with the same plan tier and no explicit label change was requested,
 	// or when the user explicitly removed this email until they re-opt-in via `aiu add --agy`.
-	saved, ignored, err := c.upsertPassiveAccount(Antigravity, email, label, planTier)
+	agyHome := agyHookHome()
+	saved, ignored, err := c.upsertPassiveAccount(Antigravity, email, label, planTier, agyHome)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +274,19 @@ func (c *Config) clearIgnoredAgy(ctx context.Context) error {
 	})
 }
 
-func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier string) (*SavedAccount, bool, error) {
+func agyHookHome() string {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		home, _ = os.UserHomeDir()
+		home = strings.TrimSpace(home)
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Clean(home)
+}
+
+func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier, agyHome string) (*SavedAccount, bool, error) {
 	// Fast unlocked check to avoid rewriting accounts.json on every 300ms heartbeat.
 	if idx, err := c.LoadIndex(); err == nil {
 		if provider == Antigravity && label == "" && isIgnoredAgy(idx, email) {
@@ -281,14 +294,23 @@ func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier 
 		}
 		for _, e := range idx.Accounts {
 			if e.Provider == provider && e.Email == email && e.Org == "" {
-				if (label == "" || e.Label == label) && (planTier == "" || e.PlanType == planTier) {
+				homeMatches := agyHome == "" || e.AgyProfile != "" || e.AgyHome == agyHome
+				if (label == "" || e.Label == label) && (planTier == "" || e.PlanType == planTier) && homeMatches {
+					recHome := e.AgyHome
+					if e.AgyProfile != "" {
+						if dir, err := c.agyProfileDir(e.AgyProfile); err == nil {
+							recHome = dir
+						}
+					}
 					return &SavedAccount{
 						Record: &Record{
-							Provider: provider,
-							Email:    e.Email,
-							Label:    e.Label,
-							PlanType: e.PlanType,
-							Source:   "statusline",
+							Provider:   provider,
+							Email:      e.Email,
+							Label:      e.Label,
+							PlanType:   e.PlanType,
+							AgyProfile: e.AgyProfile,
+							AgyHome:    recHome,
+							Source:     "statusline",
 						},
 						IsNew: false,
 					}, false, nil
@@ -324,18 +346,32 @@ func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier 
 			effectiveLabel = autoLabel(idx, provider, existing, email, "")
 		}
 		effectivePlan := firstNonEmpty(planTier, "")
+		var effectiveHome string
+		var effectiveProfile string
 		if existing != nil {
 			if effectivePlan == "" {
 				effectivePlan = existing.PlanType
 			}
 			existing.Label = effectiveLabel
 			existing.PlanType = effectivePlan
+			effectiveProfile = existing.AgyProfile
+			if existing.AgyProfile == "" && agyHome != "" {
+				existing.AgyHome = agyHome
+			}
+			effectiveHome = existing.AgyHome
+			if existing.AgyProfile != "" {
+				if dir, err := c.agyProfileDir(existing.AgyProfile); err == nil {
+					effectiveHome = dir
+				}
+			}
 		} else {
+			effectiveHome = agyHome
 			idx.Accounts = append(idx.Accounts, &IndexEntry{
 				Email:    email,
 				Label:    effectiveLabel,
 				Provider: provider,
 				PlanType: effectivePlan,
+				AgyHome:  agyHome,
 				AddedAt:  c.now().UTC().Format(time.RFC3339),
 			})
 		}
@@ -344,11 +380,13 @@ func (c *Config) upsertPassiveAccount(provider Provider, email, label, planTier 
 		}
 		saved = &SavedAccount{
 			Record: &Record{
-				Provider: provider,
-				Email:    email,
-				Label:    effectiveLabel,
-				PlanType: effectivePlan,
-				Source:   "statusline",
+				Provider:   provider,
+				Email:      email,
+				Label:      effectiveLabel,
+				PlanType:   effectivePlan,
+				AgyProfile: effectiveProfile,
+				AgyHome:    effectiveHome,
+				Source:     "statusline",
 			},
 			IsNew: existing == nil,
 		}

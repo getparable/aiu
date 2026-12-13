@@ -160,6 +160,7 @@ final class Store {
     @ObservationIgnored private var resetTimer: Timer?
     @ObservationIgnored private var updateTimer: Timer?
     @ObservationIgnored private var loginProcess: Process?
+    @ObservationIgnored private var activeObserver: NSObjectProtocol?
 
     init() {
         let saved = UserDefaults.standard.integer(forKey: "refreshMinutes")
@@ -169,6 +170,14 @@ final class Store {
         autoCheckUpdates = UserDefaults.standard.object(forKey: "autoCheckUpdates") as? Bool ?? true
         scheduleTimer()
         scheduleUpdateTimer()
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.keychainChecked, !self.loading else { return }
+                await self.refresh()
+            }
+        }
         Task { await start() }
         if autoCheckUpdates { Task { await checkForUpdates() } }
     }

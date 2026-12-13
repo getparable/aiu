@@ -22,6 +22,7 @@ type Record struct {
 	RateLimitTier         string         `json:"rateLimitTier,omitempty"`
 	PlanType              string         `json:"planType,omitempty"`
 	AgyProfile            string         `json:"agyProfile,omitempty"`
+	AgyHome               string         `json:"agyHome,omitempty"`
 	AccountID             string         `json:"accountId,omitempty"`
 	UserID                string         `json:"userId,omitempty"`
 	OrgUUID               string         `json:"orgUuid,omitempty"`
@@ -81,6 +82,7 @@ type IndexEntry struct {
 	Provider   Provider `json:"provider"`
 	PlanType   string   `json:"planType,omitempty"`   // non-secret plan tier for passive providers
 	AgyProfile string   `json:"agyProfile,omitempty"` // isolated HOME dir name under <Dir>/agy-profiles/
+	AgyHome    string   `json:"agyHome,omitempty"`    // recorded HOME directory for passive statusLine readings
 	AddedAt    string   `json:"addedAt,omitempty"`
 }
 
@@ -233,8 +235,12 @@ func (c *Config) LoadRecords(idx *Index) ([]*Record, error) {
 	for _, e := range idx.Accounts {
 		if e.Provider.IsPassive() {
 			source := "statusline"
+			agyHome := e.AgyHome
 			if e.AgyProfile != "" {
 				source = "agy-profile"
+				if dir, err := c.agyProfileDir(e.AgyProfile); err == nil {
+					agyHome = dir
+				}
 			}
 			out = append(out, &Record{
 				Provider:   e.Provider,
@@ -244,6 +250,7 @@ func (c *Config) LoadRecords(idx *Index) ([]*Record, error) {
 				OrgName:    e.OrgName,
 				PlanType:   e.PlanType,
 				AgyProfile: e.AgyProfile,
+				AgyHome:    agyHome,
 				Source:     source,
 			})
 			continue

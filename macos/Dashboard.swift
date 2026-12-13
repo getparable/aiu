@@ -114,13 +114,18 @@ extension UsageWindow {
         return points
     }
 
-    func note(at now: Date) -> String {
+    func note(at now: Date, absolute: Bool = false) -> String {
         guard isKnown else { return "The provider did not report a percentage for this limit." }
         guard let resetsAt else { return "Idle. Nothing spent in this window yet." }
-        let reset = "Resets in \(compactInterval(until: resetsAt, from: now))."
+        let reset = absolute
+            ? "Resets \(compactAbsoluteDate(resetsAt, now: now))."
+            : "Resets in \(compactInterval(until: resetsAt, from: now))."
         if isSpent { return "Limit reached. \(reset)" }
         guard let pace = pace(at: now) else { return reset }
         if let end = runsOut(at: now) {
+            if absolute {
+                return "\(pace.label). At this rate it runs out around \(compactAbsoluteDate(end, now: now)), before the \(compactAbsoluteDate(resetsAt, now: now)) reset."
+            }
             return "\(pace.label). At this rate it runs out in about \(compactInterval(until: end, from: now)), \(compactInterval(until: resetsAt, from: end)) before the reset."
         }
         return "\(pace.label). \(reset)"
@@ -745,5 +750,65 @@ struct SidebarAccountRow: View {
         parts.append(account.headroom.map { "\(Int($0.rounded()))% left" } ?? "no reading")
         if let warning = account.warning { parts.append(warning) }
         return parts.joined(separator: ", ")
+    }
+}
+
+// MARK: - Interactive date/time & copy helpers
+
+func compactAbsoluteDate(_ date: Date, now: Date) -> String {
+    if Calendar.current.isDate(date, inSameDayAs: now) {
+        return date.formatted(date: .omitted, time: .shortened)
+    }
+    return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute())
+}
+
+func fullAbsoluteDate(_ date: Date) -> String {
+    date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
+}
+
+/// Displays a relative or absolute timestamp without changing layout, shows the
+/// opposite form on hover, and flips all timestamps in the app on click.
+struct FlipTimeText: View {
+    @AppStorage("showAbsoluteDates") private var showAbsolute = false
+    let relative: String
+    let absolute: String
+    var relativeTooltip: String?
+    var absoluteTooltip: String?
+
+    var body: some View {
+        Text(showAbsolute ? absolute : relative)
+            .help(tooltip)
+            .contentShape(.rect)
+            .onTapGesture { showAbsolute.toggle() }
+            .pointerStyle(.link)
+    }
+
+    private var tooltip: String {
+        if showAbsolute {
+            return "\(relativeTooltip ?? relative) — click to switch"
+        }
+        return "\(absoluteTooltip ?? absolute) — click to switch"
+    }
+}
+
+struct CopyCommandButton: View {
+    let title: String
+    let command: String
+    var helpText: String = ""
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(command, forType: .string)
+            copied = true
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                copied = false
+            }
+        } label: {
+            Label(copied ? "Copied" : title, systemImage: copied ? "checkmark" : "document.on.document")
+        }
+        .help(helpText.isEmpty ? "Copy `\(command)`" : helpText)
     }
 }

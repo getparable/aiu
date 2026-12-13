@@ -157,8 +157,17 @@ struct ProviderCard: View {
                     Text(window.leftText)
                         .foregroundStyle(window.isSpent ? DashPalette.spent : Color.primary)
                     Text("·").foregroundStyle(.tertiary)
-                    Text(window.resetsAt.map { compactInterval(until: $0, from: now) } ?? "idle")
+                    if let resetsAt = window.resetsAt {
+                        FlipTimeText(
+                            relative: compactInterval(until: resetsAt, from: now),
+                            absolute: compactAbsoluteDate(resetsAt, now: now),
+                            relativeTooltip: "Resets in \(compactInterval(until: resetsAt, from: now))",
+                            absoluteTooltip: "Resets \(fullAbsoluteDate(resetsAt))"
+                        )
                         .foregroundStyle(.secondary)
+                    } else {
+                        Text("idle").foregroundStyle(.secondary)
+                    }
                 }
             }
             .font(.callout)
@@ -241,12 +250,18 @@ struct ResetsCard: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(compactInterval(until: entry.at, from: now))
-                    .font(.body.weight(.semibold))
-                    .monospacedDigit()
+                FlipTimeText(
+                    relative: compactInterval(until: entry.at, from: now),
+                    absolute: compactAbsoluteDate(entry.at, now: now),
+                    relativeTooltip: "Resets in \(compactInterval(until: entry.at, from: now))",
+                    absoluteTooltip: "Resets \(fullAbsoluteDate(entry.at))"
+                )
+                .font(.body.weight(.semibold))
+                .monospacedDigit()
                 Text(entry.at.formatted(.dateTime.weekday(.abbreviated).hour().minute()))
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .help("Resets \(fullAbsoluteDate(entry.at))")
             }
         }
         .padding(.vertical, 9)
@@ -357,7 +372,14 @@ struct AccountPage: View {
             Banner(text: error, symbol: "exclamationmark.triangle.fill", color: DashPalette.warn)
         }
         if let stale = account.stale {
-            Banner(text: stale.capitalizedFirst, symbol: "clock.arrow.circlepath", color: DashPalette.warn)
+            if let cmd = account.agySafeCommand {
+                Banner(text: stale.capitalizedFirst, symbol: "clock.arrow.circlepath", color: DashPalette.warn) {
+                    CopyCommandButton(title: account.agySafeCommandTitle, command: cmd, helpText: account.agySafeCommandHelp)
+                        .buttonStyle(.glass)
+                }
+            } else {
+                Banner(text: stale.capitalizedFirst, symbol: "clock.arrow.circlepath", color: DashPalette.warn)
+            }
         }
         if account.needsLogin || account.login.state == "expiring" {
             Banner(text: account.login.message.capitalizedFirst, symbol: "key.fill", color: DashPalette.warn) {
@@ -433,11 +455,21 @@ struct BurnDownCard: View {
                     .padding(.top, 14)
                 HStack {
                     if let openedAt = window.openedAt {
-                        Text("Opened \(openedAt.formatted(date: .abbreviated, time: .shortened))")
+                        FlipTimeText(
+                            relative: "Opened \(openedAt.formatted(date: .abbreviated, time: .shortened))",
+                            absolute: "Opened \(fullAbsoluteDate(openedAt))",
+                            relativeTooltip: "Opened \(openedAt.formatted(.relative(presentation: .named)))",
+                            absoluteTooltip: "Opened \(openedAt.formatted(.relative(presentation: .named))) (\(fullAbsoluteDate(openedAt)))"
+                        )
                     }
                     Spacer()
                     if let resetsAt = window.resetsAt {
-                        Text("Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                        FlipTimeText(
+                            relative: "Resets \(resetsAt.formatted(date: .abbreviated, time: .shortened))",
+                            absolute: "Resets \(fullAbsoluteDate(resetsAt))",
+                            relativeTooltip: "Resets in \(compactInterval(until: resetsAt, from: now))",
+                            absoluteTooltip: "Resets in \(compactInterval(until: resetsAt, from: now)) (\(fullAbsoluteDate(resetsAt)))"
+                        )
                     }
                 }
                 .font(.callout)
@@ -454,6 +486,7 @@ struct BurnDownCard: View {
 }
 
 struct PaceCard: View {
+    @AppStorage("showAbsoluteDates") private var showAbsoluteDates = false
     let window: UsageWindow
     let provider: Provider
     let now: Date
@@ -467,20 +500,39 @@ struct PaceCard: View {
             } else {
                 Figure(value: "–", unit: "even pace").padding(.top, 12)
             }
-            Text(window.note(at: now))
+            Text(window.note(at: now, absolute: showAbsoluteDates))
                 .font(.callout)
                 .foregroundStyle(window.noteColor(at: now))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
+                .help(window.resetsAt.map { resetsAt in
+                    showAbsoluteDates
+                        ? "Resets in \(compactInterval(until: resetsAt, from: now)) — click to switch"
+                        : "Resets \(fullAbsoluteDate(resetsAt)) — click to switch"
+                } ?? "")
+                .contentShape(.rect)
+                .onTapGesture {
+                    if window.resetsAt != nil { showAbsoluteDates.toggle() }
+                }
+                .pointerStyle(window.resetsAt != nil ? .link : .default)
             PaceGauge(window: window, color: window.isSpent ? DashPalette.spent : provider.brand, now: now)
                 .frame(height: 150)
                 .padding(.top, 14)
             Spacer(minLength: 0)
             if let resetsAt = window.resetsAt {
-                Label(resetsAt.formatted(.dateTime.weekday(.wide).hour().minute()), systemImage: "arrow.counterclockwise")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 10)
+                Label {
+                    FlipTimeText(
+                        relative: resetsAt.formatted(.dateTime.weekday(.wide).hour().minute()),
+                        absolute: fullAbsoluteDate(resetsAt),
+                        relativeTooltip: "Resets in \(compactInterval(until: resetsAt, from: now))",
+                        absoluteTooltip: "Resets \(fullAbsoluteDate(resetsAt)) (in \(compactInterval(until: resetsAt, from: now)))"
+                    )
+                } icon: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 10)
             }
         }
     }
@@ -508,8 +560,17 @@ struct LimitsCard: View {
                                 Text(window.leftText)
                                     .foregroundStyle(window.isSpent ? DashPalette.spent : Color.primary)
                                 Text("·").foregroundStyle(.tertiary)
-                                Text(window.resetsAt.map { compactInterval(until: $0, from: now) } ?? "idle")
+                                if let resetsAt = window.resetsAt {
+                                    FlipTimeText(
+                                        relative: compactInterval(until: resetsAt, from: now),
+                                        absolute: compactAbsoluteDate(resetsAt, now: now),
+                                        relativeTooltip: "Resets in \(compactInterval(until: resetsAt, from: now))",
+                                        absoluteTooltip: "Resets \(fullAbsoluteDate(resetsAt))"
+                                    )
                                     .foregroundStyle(.secondary)
+                                } else {
+                                    Text("idle").foregroundStyle(.secondary)
+                                }
                             }
                             .font(.callout)
                             .monospacedDigit()
@@ -533,19 +594,34 @@ struct LimitsCard: View {
 
 struct AccountInfoCard: View {
     @Environment(Store.self) private var store
+    @AppStorage("showAbsoluteDates") private var showAbsoluteDates = false
     let account: Account
 
     var body: some View {
         DashCard {
             Text("Account").font(.headline)
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 8) {
-                line("Login", account.login.message.capitalizedFirst,
-                     color: account.needsLogin ? DashPalette.spent : account.login.state == "expiring" ? DashPalette.warn : .primary)
+                loginRow
                 if let tier = account.tier, !tier.isEmpty { line("Plan", tier) }
                 if let org = account.distinctOrgName { line("Organization", org) }
                 line("Client", account.active ? "In use by \(account.kind.client)" : account.kind.client)
+                if account.kind == .antigravity {
+                    if let home = account.displayAgyHome {
+                        line("Home", home, color: account.isPrimaryAgyHome ? DashPalette.warn : .primary)
+                    } else {
+                        line("Home", "Not recorded — use isolated login", color: DashPalette.warn)
+                    }
+                }
                 if let fetchedAt = account.fetchedAt {
-                    line("Read", fetchedAt.formatted(.relative(presentation: .named)))
+                    GridRow {
+                        Text("Read").foregroundStyle(.secondary)
+                        FlipTimeText(
+                            relative: fetchedAt.formatted(.relative(presentation: .named)),
+                            absolute: fullAbsoluteDate(fetchedAt),
+                            relativeTooltip: "Read \(fetchedAt.formatted(.relative(presentation: .named)))",
+                            absoluteTooltip: "Read \(fullAbsoluteDate(fetchedAt))"
+                        )
+                    }
                 }
                 if account.recommended == true, let why = account.why { line("Use next", why) }
             }
@@ -558,11 +634,32 @@ struct AccountInfoCard: View {
                         store.beginLogin(account.kind, label: "", account: account)
                     }
                     .disabled(store.loginProvider != nil)
+                } else if let cmd = account.agySafeCommand {
+                    CopyCommandButton(title: account.agySafeCommandTitle, command: cmd, helpText: account.agySafeCommandHelp)
                 }
                 Spacer()
                 Button("Remove…", role: .destructive) { Task { await store.remove(account) } }
             }
             .buttonStyle(.glass)
+        }
+    }
+
+    @ViewBuilder
+    private var loginRow: some View {
+        let color: Color = account.needsLogin ? DashPalette.spent : account.login.state == "expiring" ? DashPalette.warn : .primary
+        if account.kind == .antigravity, !account.needsLogin, let fetchedAt = account.fetchedAt {
+            GridRow {
+                Text("Login").foregroundStyle(.secondary)
+                FlipTimeText(
+                    relative: account.login.message.capitalizedFirst,
+                    absolute: "Updated \(compactAbsoluteDate(fetchedAt, now: Date())) via agy",
+                    relativeTooltip: account.login.message.capitalizedFirst,
+                    absoluteTooltip: "Updated \(fullAbsoluteDate(fetchedAt)) via agy"
+                )
+                .foregroundStyle(color)
+            }
+        } else {
+            line("Login", account.login.message.capitalizedFirst, color: color)
         }
     }
 

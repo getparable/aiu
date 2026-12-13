@@ -106,12 +106,27 @@ func agyProfileEnv(profileDir string) []string {
 	for _, kv := range os.Environ() {
 		key, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(key) {
-		case "HOME", "USERPROFILE", "GEMINI_API_KEY", "GOOGLE_API_KEY":
+		case "HOME", "USERPROFILE", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE":
 			continue
 		}
 		env = append(env, kv)
 	}
 	env = append(env, "HOME="+profileDir)
+	// Force file-based token storage inside isolated profile dirs so macOS never
+	// pops up "Keychain Not Found" when HOME lacks Library/Keychains. Preserve
+	// compatibility with profiles created before this flag was set (which wrote
+	// the legacy .gemini/antigravity-unified-session marker instead).
+	legacySession := filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
+	fileSession := filepath.Join(profileDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session")
+	useForceFile := true
+	if _, err := os.Stat(legacySession); err == nil {
+		if _, err := os.Stat(fileSession); os.IsNotExist(err) {
+			useForceFile = false
+		}
+	}
+	if useForceFile {
+		env = append(env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+	}
 	if runtime.GOOS == "windows" {
 		env = append(env, "USERPROFILE="+profileDir)
 	}
@@ -400,6 +415,7 @@ func (c *Config) upsertAgyProfileAccount(email, label, profileName string) (*Sav
 		if err := c.saveIndex(idx); err != nil {
 			return err
 		}
+		profileDir, _ := c.agyProfileDir(profileName)
 		saved = &SavedAccount{
 			Record: &Record{
 				Provider:   Antigravity,
@@ -407,6 +423,7 @@ func (c *Config) upsertAgyProfileAccount(email, label, profileName string) (*Sav
 				Label:      effectiveLabel,
 				PlanType:   effectivePlan,
 				AgyProfile: profileName,
+				AgyHome:    profileDir,
 				Source:     "agy-profile",
 			},
 			IsNew: existing == nil,

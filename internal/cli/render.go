@@ -83,8 +83,11 @@ func renderAccount(p painter, res *core.Result, labelWidth int, tagged bool, now
 	switch health.State {
 	case "expired", "missing":
 		flag := ""
-		if r.Provider == core.Codex {
+		switch r.Provider {
+		case core.Codex:
 			flag = " --codex"
+		case core.Antigravity:
+			flag = " --agy"
 		}
 		note = p.red(fmt.Sprintf("%s → aiu login%s --label %s", health.Message, flag, r.Label))
 	case "expiring":
@@ -252,6 +255,8 @@ type jsonAccount struct {
 	SubscriptionType string             `json:"subscriptionType,omitempty"`
 	RateLimitTier    string             `json:"rateLimitTier,omitempty"`
 	PlanType         string             `json:"planType,omitempty"`
+	AgyProfile       string             `json:"agyProfile,omitempty"`
+	AgyHome          string             `json:"agyHome,omitempty"`
 	TokenExpiresAt   string             `json:"tokenExpiresAt,omitempty"`
 	LoginExpiresAt   string             `json:"loginExpiresAt,omitempty"`
 	Login            core.LoginHealth   `json:"login"`
@@ -321,6 +326,7 @@ func toJSON(snap *core.Snapshot, now time.Time) []jsonAccount {
 		out = append(out, jsonAccount{
 			Provider: r.Provider, Email: r.Email, Label: r.Label, Org: r.OrgUUID, OrgName: r.OrgName, Active: res.Active,
 			Tier: core.TierLabel(r), SubscriptionType: r.SubscriptionType, RateLimitTier: r.RateLimitTier, PlanType: r.PlanType,
+			AgyProfile: r.AgyProfile, AgyHome: r.AgyHome,
 			TokenExpiresAt: iso(r.ExpiresAt), LoginExpiresAt: iso(r.RefreshTokenExpiresAt),
 			Login: core.HealthOf(res, now), ReadOnly: r.IsReadOnly(), CanSwitch: !r.IsReadOnly() && !r.Missing,
 			Windows: windows, Usage: usage, Stale: res.Stale, FetchedAt: iso(res.FetchedAt), Error: res.Err,
