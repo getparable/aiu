@@ -11,7 +11,9 @@ CLI_DEST  ?= $(HOME)/.local/bin
 # own, and that nested sandbox cannot be applied when the build is already sandboxed —
 # Homebrew's builder fails with "sandbox_apply: Operation not permitted" and every
 # macro then silently fails to expand. The plugins here are Apple's own.
-SWIFT      = swiftc -O -parse-as-library -swift-version 5 -disable-sandbox
+SWIFT         = swiftc -O -parse-as-library -swift-version 5 -disable-sandbox
+SWIFT_SDK    ?=
+SWIFT_SOURCES = macos/AIUModel.swift macos/AIUBar.swift macos/Dashboard.swift macos/DashboardPages.swift macos/SettingsPage.swift macos/Onboarding.swift
 
 # Release signing. SIGN_ID defaults to the first "Developer ID Application" identity in
 # the keychain; NOTARY_PROFILE names credentials saved with `xcrun notarytool store-credentials`.
@@ -56,20 +58,23 @@ icon:
 # breaks. Fail here instead, for whoever removed it, while they still have the context.
 app:
 	@case "$(SWIFT)" in *-disable-sandbox*) ;; *) 	  echo "error: SWIFT has lost -disable-sandbox — see the comment on it; without the flag"; 	  echo "       @Observable silently fails to expand wherever the build is already sandboxed"; 	  exit 1 ;; esac
-	rm -rf $(APP)
-	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources bin
-ifeq ($(BIN_ARCH),universal)
-	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CC="clang -arch arm64" go build -ldflags "$(LDFLAGS)" -o bin/aiu-arm64 ./cmd/aiu
-	CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CC="clang -arch x86_64" go build -ldflags "$(LDFLAGS)" -o bin/aiu-amd64 ./cmd/aiu
-	lipo -create -output $(APP)/Contents/MacOS/aiu bin/aiu-arm64 bin/aiu-amd64
-	$(SWIFT) -target arm64-apple-macosx26.0 macos/AIUModel.swift macos/AIUBar.swift macos/Dashboard.swift macos/DashboardPages.swift macos/SettingsPage.swift macos/Onboarding.swift -o bin/AIUBar-arm64
-	$(SWIFT) -target x86_64-apple-macosx26.0 macos/AIUModel.swift macos/AIUBar.swift macos/Dashboard.swift macos/DashboardPages.swift macos/SettingsPage.swift macos/Onboarding.swift -o bin/AIUBar-x86_64
-	lipo -create -output $(APP)/Contents/MacOS/AIUBar bin/AIUBar-arm64 bin/AIUBar-x86_64
-else
-	CGO_ENABLED=1 go build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/aiu
-	cp $(BIN) $(APP)/Contents/MacOS/aiu
-	$(SWIFT) -target $(shell uname -m)-apple-macosx26.0 macos/AIUModel.swift macos/AIUBar.swift macos/Dashboard.swift macos/DashboardPages.swift macos/SettingsPage.swift macos/Onboarding.swift -o $(APP)/Contents/MacOS/AIUBar
-endif
+	@set -eu; \
+	  sdk=$$(SWIFT="$(SWIFT)" SWIFT_SDK="$(SWIFT_SDK)" sh scripts/resolve-swift-sdk.sh); \
+	  rm -rf $(APP); \
+	  mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources bin; \
+	  set --; if [ -n "$$sdk" ]; then set -- -sdk "$$sdk"; fi; \
+	  if [ "$(BIN_ARCH)" = universal ]; then \
+	    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CC="clang -arch arm64" go build -ldflags "$(LDFLAGS)" -o bin/aiu-arm64 ./cmd/aiu; \
+	    CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CC="clang -arch x86_64" go build -ldflags "$(LDFLAGS)" -o bin/aiu-amd64 ./cmd/aiu; \
+	    lipo -create -output $(APP)/Contents/MacOS/aiu bin/aiu-arm64 bin/aiu-amd64; \
+	    $(SWIFT) "$$@" -target arm64-apple-macosx26.0 $(SWIFT_SOURCES) -o bin/AIUBar-arm64; \
+	    $(SWIFT) "$$@" -target x86_64-apple-macosx26.0 $(SWIFT_SOURCES) -o bin/AIUBar-x86_64; \
+	    lipo -create -output $(APP)/Contents/MacOS/AIUBar bin/AIUBar-arm64 bin/AIUBar-x86_64; \
+	  else \
+	    CGO_ENABLED=1 go build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/aiu; \
+	    cp $(BIN) $(APP)/Contents/MacOS/aiu; \
+	    $(SWIFT) "$$@" -target $$(uname -m)-apple-macosx26.0 $(SWIFT_SOURCES) -o $(APP)/Contents/MacOS/AIUBar; \
+	  fi
 	cp internal/core/assets/*.svg macos/AppIcon.icns $(APP)/Contents/Resources/
 	sed -e 's/__VERSION__/$(VERSION)/g' -e 's/__BUILD__/$(BUILD)/g' -e 's/__BUNDLE_ID__/$(BUNDLE_ID)/g' macos/Info.plist.in > $(APP)/Contents/Info.plist
 	codesign --force --timestamp=none --identifier "$(CLI_ID)" --sign "$(APP_SIGN_ID)" $(APP)/Contents/MacOS/aiu
